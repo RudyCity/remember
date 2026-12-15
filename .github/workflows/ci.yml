@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # fastembed downloads EmbeddingGemma ONNX at build/test time on the
+  # embeddings feature; the core feature set stays fully offline.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: test (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: ""            # default feature set
+          - features: mcp-http      # axum/tokio stack
+          - features: sqlite        # SQLite backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.88"        # MSRV per Cargo.toml
+      - name: Build
+        run: cargo build --locked --verbose --features "${{ matrix.features }}"
+      - name: Unit + integration tests
+        run: cargo test --locked --verbose --features "${{ matrix.features }}"
+      - name: Feature combination (mcp-http + sqlite)
+        if: matrix.features == 'mcp-http'
+        run: cargo test --locked --features "mcp-http sqlite"
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.88"
+          components: clippy
+      - name: Clippy (deny warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.88"
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check

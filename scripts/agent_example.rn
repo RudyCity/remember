@@ -1,0 +1,43 @@
+// Example agent memory script. Run with:
+//   cargo run -- run scripts/agent_example.rn
+//
+// The host predefines the mem_* native functions (see src/rune_host.rs).
+// MemoryHit fields id/agent_id/kind/content/tags/importance/score/created_at/access_count are readable.
+
+pub fn main() {
+    // Store a long-term fact about the user.
+    mem_remember(
+        "User prefers concise answers in Indonesian",
+        "semantic",
+        ["preference", "user", "language"],
+        0.9,
+    );
+
+    // Store something that happened in this session.
+    mem_remember(
+        "User asked to build an agent memory with Rune",
+        "episodic",
+        ["rune", "task"],
+        0.6,
+    );
+
+    // Working memory expires quickly (host-side TTL, see CLI --ttl).
+    mem_remember(
+        "Drafting the README intro right now",
+        "working",
+        ["draft"],
+        0.3,
+    );
+
+    println!("total memories: {}", mem_count());
+
+    let hits = mem_recall("user preference language", 5);
+    for hit in hits {
+        println!("- [{}] {} (score: {})", hit.kind, hit.content, hit.score);
+    }
+
+    let procedures = mem_recall_kind("deploy release", "procedural", 5);
+    if procedures.is_empty() {
+        println!("no procedural memories yet");
+    }
+}

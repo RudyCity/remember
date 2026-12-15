@@ -1,0 +1,36 @@
+[package]
+name = "remember"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "remember - persistent agent memory, scriptable with Rune"
+license = "MIT"
+
+[features]
+default = []
+mcp-http = ["dep:tokio", "dep:axum", "dep:tokio-stream", "dep:async-stream"]
+llm = ["dep:ureq"]
+embeddings = ["dep:fastembed", "dep:ort", "dep:ureq"]
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+rune = "0.14.2"
+rune-modules = "0.14.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["rustls", "json"], optional = true }
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+ort = { version = "=2.0.0-rc.15", features = ["cuda"], optional = true }
+fastembed = { version = "7.8", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "fancy-regex"], optional = true }
+# Cross-platform advisory file lock (Windows: LockFileEx, unix: flock) —
+# keeps a CLI invocation and an MCP server from interleaving read-modify-write
+# cycles on the same JSON store.
+fs4 = "0.13"
+# MCP streamable HTTP transport (feature `mcp-http`).
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "signal", "time", "sync"], optional = true }
+axum = { version = "0.8", features = ["json"], optional = true }
+tokio-stream = { version = "0.1", optional = true }
+async-stream = { version = "0.3", optional = true }
+
+[profile.release]
+opt-level = 2
