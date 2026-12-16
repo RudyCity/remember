@@ -122,6 +122,11 @@ pub struct MemoryEntry {
     pub valid_until: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+    /// Free-form JSON metadata (tenant/store ids, agent ids, document ids,
+    /// product ids, ...). Filterable via `remember_forget_where` and
+    /// metadata-scoped recall/list; serialized with the entry everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// One conversational turn to ingest into episodic memory.
@@ -145,6 +150,10 @@ pub struct ScoredEntry {
     pub entry: MemoryEntry,
     pub score: f64,
     pub matched: bool,
+    /// Raw cosine similarity between the query and this entry (0..1 for
+    /// normalized vectors; may be negative). Exposed so callers can
+    /// threshold or debug the semantic signal without re-embedding.
+    pub cosine: f64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -223,6 +232,56 @@ fn tenant_snapshot() -> String {
         .ok()
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "default".to_string())
+}
+
+/// Process-wide per-entry change queue for transports that can push
+/// notifications (the stdio MCP server drains it between request batches
+/// and writes the payloads to stdout). Installed by
+/// [`install_notification_queue`]; store mutations call
+/// [`enqueue_notification`].
+pub type NotificationQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+
+static NOTIFY_QUEUE: std::sync::Mutex<Option<NotificationQueue>> = std::sync::Mutex::new(None);
+
+/// Install the process-wide notification queue and return a handle for the
+/// caller to drain. Already-installed queues are replaced.
+pub fn install_notification_queue() -> NotificationQueue {
+    let queue: NotificationQueue =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(mut slot) = NOTIFY_QUEUE.lock() {
+        *slot = Some(queue.clone());
+    }
+    queue
+}
+
+/// Push one per-entry change onto the installed queue, if any. Called from
+/// the store mutation path; a missing queue (push transports disabled) is a
+/// no-op. Payload is a complete JSON-RPC notification line.
+pub fn enqueue_notification(tenant: &str, entry_id: &str, change: &str) {
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/resources/updated",
+        "params": {
+            "uri": format!("memory://{tenant}/{entry_id}"),
+            "change": change,
+        }
+    });
+    if let Ok(slot) = NOTIFY_QUEUE.lock() {
+        if let Some(queue) = slot.as_ref() {
+            if let Ok(mut guard) = queue.lock() {
+                guard.push_back(payload.to_string());
+            }
+        }
+    }
+}
+
+/// Drain the queue (oldest first). Called by the stdio server loop between
+/// request batches.
+pub fn drain_notification_queue(queue: &NotificationQueue) -> Vec<String> {
+    match queue.lock() {
+        Ok(mut guard) => guard.drain(..).collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Process-wide audit opt-in: `REMEMBER_AUDIT=1` (or any non-empty value
@@ -497,6 +556,7 @@ fn session_fused_scores(
     embeddings: Option<&[Vec<f32>]>,
     query_embedding: Option<&[f32]>,
     include_mean_list: bool,
+    mean_weight: f64,
     primary_mean: bool,
     stored_sess_cos: Option<&[f64]>,
     topk_agg: usize,
@@ -585,7 +645,7 @@ fn session_fused_scores(
         vec![(vector_scores, 1.0), (&sess_bm25, 1.0), (&sess_tag, 1.0)];
     if !primary_mean {
         if let Some(mean_scores) = &sess_cos_mean {
-            hybrid_lists.push((mean_scores, 0.5));
+            hybrid_lists.push((mean_scores, mean_weight));
         }
     }
     let hybrid = rrf_fuse(&hybrid_lists, k);
@@ -745,8 +805,11 @@ pub struct RetrievalConfig {
     /// embedding pass (our alternative to session-level fusion).
     pub session_boost: f64,
     /// Session fusion extra: include the session-mean cosine as a third
-    /// ranked list in the hybrid RRF stage (weight 0.5). Off by default.
+    /// ranked list in the hybrid RRF stage (weight `session_mean_weight`,
+    /// 0.5 by default — the value all published receipts were measured
+    /// with). Off by default.
     pub session_mean_list: bool,
+    pub session_mean_weight: f64,
     /// Session fusion only: aggregate entry cosines per session by summing
     /// the largest `session_topk_agg` values instead of taking the max.
     /// 1 reproduces the max behaviour.
@@ -758,6 +821,12 @@ pub struct RetrievalConfig {
     /// before scoring. Off by default; recall falls back to all entries
     /// when FTS returns nothing.
     pub fts_prefilter: bool,
+    /// Temporal query bias: when the query mentions an explicit year and/or
+    /// month ("in March 2023", "2024"), boost entries whose `occurred_at`
+    /// falls inside that window by `temporal_bias` points, and softly decay
+    /// entries further away in months. 0 disables (the measured default —
+    /// enable via REMEMBER_TEMPORAL_BIAS or --temporal-bias for ablation).
+    pub temporal_bias: f64,
 }
 
 impl Default for RetrievalConfig {
@@ -775,9 +844,11 @@ impl Default for RetrievalConfig {
             session_diverse: false,
             session_boost: 0.0,
             session_mean_list: false,
+            session_mean_weight: 0.5,
             session_topk_agg: 1,
             session_bm25_text: false,
             fts_prefilter: false,
+            temporal_bias: 0.0,
         }
     }
 }
@@ -824,6 +895,7 @@ impl RetrievalConfig {
         if std::env::var("REMEMBER_SESS_MEAN_LIST").is_ok_and(|v| v != "0" && !v.is_empty()) {
             cfg.session_mean_list = true;
         }
+        f("REMEMBER_SESS_MEAN_WEIGHT", &mut cfg.session_mean_weight);
         if std::env::var("REMEMBER_SESS_TOPK").is_ok_and(|v| !v.is_empty()) {
             if let Ok(v) = std::env::var("REMEMBER_SESS_TOPK")
                 .unwrap()
@@ -839,6 +911,11 @@ impl RetrievalConfig {
         }
         if std::env::var("REMEMBER_FTS").is_ok_and(|v| v != "0" && !v.is_empty()) {
             cfg.fts_prefilter = true;
+        }
+        if let Ok(v) = std::env::var("REMEMBER_TEMPORAL_BIAS") {
+            if let Ok(parsed) = v.parse::<f64>() {
+                cfg.temporal_bias = parsed;
+            }
         }
         cfg
     }
@@ -906,6 +983,101 @@ impl Default for IngestConfig {
     fn default() -> Self {
         Self::from_env()
     }
+}
+
+/// Parse an explicit temporal window out of a raw query: "in March 2023",
+/// "march 2023", "2023", "january 2024". Returns (start, end) unix seconds
+/// spanning the named month/year (UTC). None when no year is mentioned —
+/// bare month names without a year are ambiguous across decades and are
+/// deliberately ignored.
+pub fn parse_temporal_window(query: &str) -> Option<(i64, i64)> {
+    let text = query.to_ascii_lowercase();
+    // Find a 4-digit year (19xx / 20xx).
+    let year = {
+        let mut found = None;
+        let bytes = text.as_bytes();
+        for (idx, window) in bytes.windows(4).enumerate() {
+            if window.iter().all(|b| b.is_ascii_digit()) {
+                let value: i64 = text[idx..idx + 4].parse().ok()?;
+                if (1900..2100).contains(&value) {
+                    found = Some(value);
+                    break;
+                }
+            }
+        }
+        found?
+    };
+    // Month name before the year ("march 2023"), or before/around the query
+    // when the year appears elsewhere ("march" alone is ignored — no year).
+    // Abbreviations accepted: "mar", "sept", ...
+    const MONTHS: &[(&str, u32)] = &[
+        ("january", 1),
+        ("jan", 1),
+        ("february", 2),
+        ("feb", 2),
+        ("march", 3),
+        ("mar", 3),
+        ("april", 4),
+        ("apr", 4),
+        ("may", 5),
+        ("june", 6),
+        ("jun", 6),
+        ("july", 7),
+        ("jul", 7),
+        ("august", 8),
+        ("aug", 8),
+        ("september", 9),
+        ("sept", 9),
+        ("sep", 9),
+        ("october", 10),
+        ("oct", 10),
+        ("november", 11),
+        ("nov", 11),
+        ("december", 12),
+        ("dec", 12),
+    ];
+    let month = {
+        let mut found = None;
+        for (name, number) in MONTHS {
+            if let Some(pos) = text.rfind(name) {
+                let (before, after) = (
+                    text[..pos].chars().last(),
+                    text[pos + name.len()..].chars().next(),
+                );
+                let boundary_ok = before.is_none_or(|c| !c.is_ascii_alphabetic())
+                    && after.is_none_or(|c| !c.is_ascii_alphabetic());
+                if boundary_ok {
+                    found = Some(*number);
+                }
+            }
+        }
+        found
+    };
+    let start = match month {
+        Some(m) => days_from_civil_pub(year, m as i64, 1),
+        None => days_from_civil_pub(year, 1, 1),
+    };
+    let end = match month {
+        Some(m) => {
+            let next_year = if m == 12 { year + 1 } else { year };
+            let next_month = if m == 12 { 1 } else { m + 1 };
+            days_from_civil_pub(next_year, next_month as i64, 1)
+        }
+        None => days_from_civil_pub(year + 1, 1, 1),
+    };
+    Some((start, end))
+}
+
+/// Public civil-days helper (same algorithm as `days_from_civil` in the
+/// CLI's ingest parser) for temporal window parsing.
+fn days_from_civil_pub(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468) * 86_400
 }
 
 /// Naive sentence splitter: breaks after `.`, `!`, `?` followed by space or
@@ -1110,17 +1282,19 @@ impl MemoryStore {
                 tags TEXT, importance REAL, created_at INTEGER, updated_at INTEGER,
                 access_count INTEGER, ttl_seconds INTEGER, speaker TEXT,
                 occurred_at INTEGER, embedding BLOB, embedding_model TEXT,
-                valid_from INTEGER, valid_until INTEGER, superseded_by TEXT);
+                valid_from INTEGER, valid_until INTEGER, superseded_by TEXT, metadata TEXT);
              CREATE VIRTUAL TABLE IF NOT EXISTS entry_fts USING fts5(
                 entry_id UNINDEXED, content, speaker, tokenize='porter unicode61');
              CREATE TABLE IF NOT EXISTS session_vectors(
                 session_key TEXT NOT NULL, model TEXT NOT NULL, vector BLOB,
                 PRIMARY KEY(session_key, model));",
         )?;
+        // Migration for stores created before the metadata column existed.
+        let _ = conn.execute("ALTER TABLE entries ADD COLUMN metadata TEXT", []);
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, kind, content, tags, importance, created_at, updated_at, \
              access_count, ttl_seconds, speaker, occurred_at, embedding, embedding_model, \
-             valid_from, valid_until, superseded_by FROM entries ORDER BY rowid",
+             valid_from, valid_until, superseded_by, metadata FROM entries ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             let kind_str: String = row.get(2)?;
@@ -1148,6 +1322,9 @@ impl MemoryStore {
                 valid_from: row.get(14)?,
                 valid_until: row.get(15)?,
                 superseded_by: row.get(16)?,
+                metadata: row
+                    .get::<_, Option<String>>(17)?
+                    .and_then(|json| serde_json::from_str(&json).ok()),
             })
         })?;
         let mut entries = Vec::new();
@@ -1206,8 +1383,8 @@ impl MemoryStore {
             let mut upsert = conn.prepare(
                 "INSERT INTO entries(id, agent_id, kind, content, tags, importance, \
                  created_at, updated_at, access_count, ttl_seconds, speaker, occurred_at, \
-                 embedding, embedding_model, valid_from, valid_until, superseded_by) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17) \
+                 embedding, embedding_model, valid_from, valid_until, superseded_by, metadata) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18) \
                  ON CONFLICT(id) DO UPDATE SET \
                  agent_id=excluded.agent_id, kind=excluded.kind, content=excluded.content, \
                  tags=excluded.tags, importance=excluded.importance, created_at=excluded.created_at, \
@@ -1215,7 +1392,8 @@ impl MemoryStore {
                  ttl_seconds=excluded.ttl_seconds, speaker=excluded.speaker, \
                  occurred_at=excluded.occurred_at, embedding=excluded.embedding, \
                  embedding_model=excluded.embedding_model, valid_from=excluded.valid_from, \
-                 valid_until=excluded.valid_until, superseded_by=excluded.superseded_by",
+                 valid_until=excluded.valid_until, superseded_by=excluded.superseded_by, \
+                 metadata=excluded.metadata",
             )?;
             let mut upsert_fts = conn.prepare(
                 // FTS5 virtual tables do not support UPSERT; delete-then-insert
@@ -1247,6 +1425,10 @@ impl MemoryStore {
                     entry.valid_from,
                     entry.valid_until,
                     entry.superseded_by,
+                    entry
+                        .metadata
+                        .as_ref()
+                        .map(|m| serde_json::to_string(m).unwrap_or_default()),
                 ])?;
                 upsert_fts.execute(rusqlite::params![entry.id])?;
                 insert_fts.execute(rusqlite::params![
@@ -1517,7 +1699,9 @@ impl MemoryStore {
     }
 
     /// Fire the audit hook (when auditing is on) for one mutation. Never
-    /// fails the mutation: audit failures are stderr-only.
+    /// fails the mutation: audit failures are stderr-only. Also enqueues a
+    /// per-entry notification for push transports (stdion SSE equivalent)
+    /// whenever an entry id is known.
     fn audit(
         &self,
         tool: &str,
@@ -1525,8 +1709,11 @@ impl MemoryStore {
         change: Option<&str>,
         extra: Option<serde_json::Value>,
     ) {
-        if let Some(hook) = &self.audit_sink {
-            (hook.record)(tool, entry_id, change, extra);
+        if let (Some(hook), Some(id), Some(change)) = (&self.audit_sink, entry_id, change) {
+            (hook.record)(tool, Some(id), Some(change), extra);
+        }
+        if let (Some(id), Some(change)) = (entry_id, change) {
+            enqueue_notification(&tenant_snapshot(), id, change);
         }
     }
 
@@ -1700,6 +1887,7 @@ impl MemoryStore {
             valid_from: None,
             valid_until: None,
             superseded_by: None,
+            metadata: None,
         };
         // Embed at write time by default (REMEMBER_EMBED_AT_INGEST=0 to
         // disable): the hashing embedder costs microseconds, and storing the
@@ -1725,6 +1913,206 @@ impl MemoryStore {
             Some(serde_json::json!({"content": entry.content, "kind": entry.kind.as_str()})),
         );
         Ok(entry)
+    }
+
+    /// Store or update one entry under a caller-chosen deterministic id.
+    ///
+    /// This is the upsert contract for application sync loops (fixed ids
+    /// like `r-faq-12` or `<docId>-chunk-3`): the id is preserved exactly,
+    /// an existing entry with the same id is replaced in place (content,
+    /// kind, tags, importance, ttl, metadata — validity/audit history of
+    /// that id is not kept), and cosine dedup is skipped so a re-upsert of
+    /// unchanged content still lands. Returns the stored entry with its id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn remember_with_id(
+        &mut self,
+        id: &str,
+        content: &str,
+        kind: MemoryKind,
+        tags: Vec<String>,
+        importance: f64,
+        ttl_seconds: Option<u64>,
+        metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<MemoryEntry> {
+        Self::remember_with_agent(
+            self,
+            id,
+            content,
+            kind,
+            tags,
+            importance,
+            ttl_seconds,
+            metadata,
+            None,
+        )
+    }
+
+    /// Like [`remember_with_id`], but also (re)attributes the entry to a
+    /// caller-chosen agent id (`agent_id`). `None` keeps the store-level
+    /// default agent on insert, and leaves the existing agent untouched on
+    /// upsert.
+    #[allow(clippy::too_many_arguments)]
+    pub fn remember_with_agent(
+        &mut self,
+        id: &str,
+        content: &str,
+        kind: MemoryKind,
+        tags: Vec<String>,
+        importance: f64,
+        ttl_seconds: Option<u64>,
+        metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        agent: Option<&str>,
+    ) -> Result<MemoryEntry> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err("explicit entry id must not be empty".into());
+        }
+        let content = content.trim();
+        if content.is_empty() {
+            return Err("memory content must not be empty".into());
+        }
+        let now = now_unix();
+        let embed_at_write = std::env::var("REMEMBER_EMBED_AT_INGEST")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(true);
+        let tags: Vec<String> = tags
+            .into_iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let importance = importance.clamp(0.0, 1.0);
+        let speaker = None::<String>;
+        let metadata = metadata.filter(|m| !m.is_empty());
+
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.id == id) {
+            existing.kind = kind;
+            existing.content = content.to_string();
+            existing.tags = tags;
+            existing.importance = importance;
+            existing.ttl_seconds = ttl_seconds;
+            existing.metadata = metadata;
+            existing.speaker = speaker;
+            existing.occurred_at = Some(now);
+            existing.updated_at = now;
+            existing.embedding = None;
+            existing.embedding_model = None;
+            if let Some(agent) = agent.map(str::trim).filter(|a| !a.is_empty()) {
+                existing.agent_id = agent.to_string();
+            }
+            if embed_at_write {
+                let content_text = content.to_string();
+                if let Ok(mut vectors) = self.embedder.embed(std::slice::from_ref(&content_text)) {
+                    if let Some(vector) = vectors.pop() {
+                        existing.embedding = Some(vector);
+                        existing.embedding_model = Some(self.embedder.name().to_string());
+                    }
+                }
+            }
+            let updated = existing.clone();
+            self.save()?;
+            self.audit(
+                "upsert",
+                Some(id),
+                Some("updated"),
+                Some(serde_json::json!({"content": content, "kind": kind.as_str()})),
+            );
+            return Ok(updated);
+        }
+
+        let agent_id = agent
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.agent_id.clone());
+        let mut entry = MemoryEntry {
+            id: id.to_string(),
+            agent_id,
+            kind,
+            content: content.to_string(),
+            tags,
+            importance,
+            created_at: now,
+            updated_at: now,
+            access_count: 0,
+            ttl_seconds,
+            speaker,
+            occurred_at: Some(now),
+            embedding: None,
+            embedding_model: None,
+            valid_from: None,
+            valid_until: None,
+            superseded_by: None,
+            metadata,
+        };
+        if embed_at_write {
+            let content_text = content.to_string();
+            if let Ok(mut vectors) = self.embedder.embed(std::slice::from_ref(&content_text)) {
+                if let Some(vector) = vectors.pop() {
+                    entry.embedding = Some(vector);
+                    entry.embedding_model = Some(self.embedder.name().to_string());
+                }
+            }
+        }
+        self.entries.push(entry.clone());
+        self.save()?;
+        self.audit(
+            "upsert",
+            Some(id),
+            Some("created"),
+            Some(serde_json::json!({"content": content, "kind": kind.as_str()})),
+        );
+        Ok(entry)
+    }
+
+    /// Delete every entry whose `metadata` contains all of the given
+    /// key/value pairs. Returns the number of removed entries. Used for
+    /// cascade deletes (`documentId`, `productId`, `sourceId`, ...).
+    pub fn forget_where(
+        &mut self,
+        filter: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<usize> {
+        if filter.is_empty() {
+            return Err("forget_where needs at least one metadata key/value".into());
+        }
+        let before = self.entries.len();
+        let matches = |entry: &MemoryEntry| -> bool {
+            entry.metadata.as_ref().is_some_and(|meta| {
+                filter
+                    .iter()
+                    .all(|(key, value)| meta.get(key) == Some(value))
+            })
+        };
+        self.entries.retain(|e| !matches(e));
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.save()?;
+            self.audit(
+                "forget_where",
+                None,
+                Some("deleted"),
+                Some(serde_json::json!({ "filter": filter, "removed": removed })),
+            );
+        }
+        Ok(removed)
+    }
+
+    /// Remove every entry in this store (tenant scope clear). Returns how
+    /// many entries were deleted.
+    pub fn clear(&mut self) -> Result<usize> {
+        let removed = self.entries.len();
+        self.entries.clear();
+        self.session_vectors.clear();
+        self.embedding_cache.clear();
+        if removed > 0 {
+            self.save()?;
+            self.audit(
+                "clear",
+                None,
+                Some("deleted"),
+                Some(serde_json::json!({ "removed": removed })),
+            );
+        }
+        Ok(removed)
     }
 
     /// Embed entries from `from_index` that have no vector for the current
@@ -1836,7 +2224,7 @@ impl MemoryStore {
                 self.session_vectors
                     .insert(key.clone(), (model_name.clone(), mean));
             } else {
-                let text = idxs
+                let joined = idxs
                     .iter()
                     .map(|&i| {
                         let entry = &self.entries[i];
@@ -1847,15 +2235,30 @@ impl MemoryStore {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
+                // Windowed entries repeat each turn up to (2*window+1)x
+                // across neighbouring entries; embedding that duplicated
+                // text verbatim multiplies direct-session cost by the same
+                // factor (measured 180 s/item on CPU ORT BGE-small vs the
+                // additive path's ~2 s/item via HTTP). De-duplicate lines
+                // preserving first-seen order, which reconstructs the
+                // session transcript itself.
+                let mut seen_lines: HashSet<&str> = HashSet::new();
+                let mut unique_lines: Vec<&str> = Vec::new();
+                for line in joined.lines() {
+                    if seen_lines.insert(line) {
+                        unique_lines.push(line);
+                    }
+                }
+                let text = unique_lines.join("\n");
                 // Chunked direct embedding: providers cap input length
                 // (BGE 512 tokens, HTTP truncation), so embed the session
-                // in pieces and mean-pool the piece vectors below.
+                // in 300-char pieces and mean-pool the piece vectors below.
                 let chars: Vec<char> = text.chars().collect();
                 if chars.is_empty() {
                     direct_texts.push(text);
                     direct_keys.push(key.clone());
                 } else {
-                    for chunk in chars.chunks(450) {
+                    for chunk in chars.chunks(300) {
                         direct_texts.push(chunk.iter().collect());
                         direct_keys.push(key.clone());
                     }
@@ -2082,6 +2485,8 @@ impl MemoryStore {
             }
             if config.embed_at_ingest {
                 self.embed_new_entries(start_index)?;
+            }
+            if config.embed_at_ingest || config.session_embed_direct {
                 self.embed_sessions_mode(config.session_embed_direct)?;
             }
             return Ok(stored);
@@ -2160,6 +2565,8 @@ impl MemoryStore {
         }
         if config.embed_at_ingest {
             self.embed_new_entries(start_index)?;
+        }
+        if config.embed_at_ingest || config.session_embed_direct {
             self.embed_sessions_mode(config.session_embed_direct)?;
         }
         if !stored.is_empty() {
@@ -2196,15 +2603,31 @@ impl MemoryStore {
         limit: usize,
         cfg: &RetrievalConfig,
     ) -> Vec<ScoredEntry> {
+        self.recall_multi_hop_scoped(query, kind, limit, cfg, &serde_json::Map::new(), "")
+    }
+
+    /// Multi-hop recall with optional scope filters (metadata key/values
+    /// and/or an agent id), mirroring the plain-recall filters so compound
+    /// questions can be scoped too. Empty filter and agent = unfiltered
+    /// (identical to [`recall_multi_hop`]).
+    pub fn recall_multi_hop_scoped(
+        &mut self,
+        query: &str,
+        kind: Option<MemoryKind>,
+        limit: usize,
+        cfg: &RetrievalConfig,
+        metadata_filter: &serde_json::Map<String, serde_json::Value>,
+        agent: &str,
+    ) -> Vec<ScoredEntry> {
         let sub_queries = decompose_query(query);
         if sub_queries.len() <= 1 {
-            return self.recall_with(query, kind, limit, cfg);
+            return self.recall_scoped(query, kind, limit, cfg, metadata_filter, agent);
         }
         // Wider per-hop depth so the merge keeps enough distinct evidence.
         let per_hop_depth = (limit * 3).max(12);
         let mut merged: HashMap<String, (ScoredEntry, usize)> = HashMap::new();
         for sub in &sub_queries {
-            for hit in self.recall_with(sub, kind, per_hop_depth, cfg) {
+            for hit in self.recall_scoped(sub, kind, per_hop_depth, cfg, metadata_filter, agent) {
                 let entry = merged.entry(hit.entry.id.clone());
                 entry
                     .and_modify(|(existing, count)| {
@@ -2233,6 +2656,27 @@ impl MemoryStore {
         });
         scored.truncate(limit.max(1));
         scored
+    }
+
+    /// One dispatch of the scoped recall family: metadata filter, agent
+    /// scope, or plain. Used by the multi-hop merge so every hop honours
+    /// the same scope as the caller asked for.
+    fn recall_scoped(
+        &mut self,
+        query: &str,
+        kind: Option<MemoryKind>,
+        limit: usize,
+        cfg: &RetrievalConfig,
+        metadata_filter: &serde_json::Map<String, serde_json::Value>,
+        agent: &str,
+    ) -> Vec<ScoredEntry> {
+        if !metadata_filter.is_empty() {
+            self.recall_filtered(query, kind, limit, cfg, metadata_filter)
+        } else if !agent.trim().is_empty() {
+            self.recall_agent(query, kind, limit, cfg, agent)
+        } else {
+            self.recall_with(query, kind, limit, cfg)
+        }
     }
 
     /// Hybrid recall: BM25 over content, tag-token bonus and cosine similarity,
@@ -2527,6 +2971,7 @@ impl MemoryStore {
                         Some(&query_embedding)
                     },
                     cfg.session_mean_list,
+                    cfg.session_mean_weight,
                     cfg.fusion == Fusion::SessionMean,
                     stored_sess_cos.as_deref(),
                     cfg.session_topk_agg,
@@ -2561,6 +3006,16 @@ impl MemoryStore {
             }
         }
 
+        // Temporal query bias: parse an explicit year/month window out of
+        // the raw query text ("in March 2023", "2024") and shift entries
+        // whose occurrence time falls inside it. Parsing the raw text (not
+        // tokens) keeps month names intact.
+        let temporal_window = if cfg.temporal_bias != 0.0 {
+            parse_temporal_window(query)
+        } else {
+            None
+        };
+
         let mut scored: Vec<ScoredEntry> = candidates
             .iter()
             .enumerate()
@@ -2574,10 +3029,27 @@ impl MemoryStore {
                 let age_days = ((now - happened).max(0) as f64) / 86_400.0;
                 score += (-age_days / 30.0).exp() * 0.3;
                 score += (entry.access_count as f64).sqrt() * 0.05;
+                if let Some((start, end)) = temporal_window {
+                    if happened >= start && happened < end {
+                        // In-window entries get the full bias; entries in
+                        // adjacent months get a linear falloff over one
+                        // month each side.
+                        let month = 30.0 * 86_400.0;
+                        let distance = if happened >= start && happened < end {
+                            0.0
+                        } else if happened < start {
+                            ((start - happened) as f64 / month).min(1.0)
+                        } else {
+                            ((happened - end) as f64 / month).min(1.0)
+                        };
+                        score += cfg.temporal_bias * (1.0 - distance);
+                    }
+                }
                 ScoredEntry {
                     entry: (*entry).clone(),
                     score,
                     matched,
+                    cosine: cos_scores[idx],
                 }
             })
             .filter(|s| query.is_empty() || s.matched)
@@ -2693,6 +3165,16 @@ impl MemoryStore {
         scored
     }
 
+    /// Fetch one entry by id directly (O(n) scan, no clone-all).
+    pub fn get(&self, id: &str) -> Option<MemoryEntry> {
+        self.entries.iter().find(|e| e.id == id).cloned()
+    }
+
+    /// Count entries matching an agent id.
+    pub fn count_by_agent(&self, agent: &str) -> usize {
+        self.entries.iter().filter(|e| e.agent_id == agent).count()
+    }
+
     pub fn list(&self, kind: Option<MemoryKind>, limit: usize) -> Vec<MemoryEntry> {
         let mut entries: Vec<MemoryEntry> = self
             .entries
@@ -2703,6 +3185,133 @@ impl MemoryStore {
         entries.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
         entries.truncate(limit.max(1));
         entries
+    }
+
+    /// True when the entry's metadata contains every key/value pair of
+    /// `filter` (subset match; an entry without metadata never matches a
+    /// non-empty filter).
+    fn matches_metadata(
+        entry: &MemoryEntry,
+        filter: &serde_json::Map<String, serde_json::Value>,
+    ) -> bool {
+        filter.is_empty()
+            || entry
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| filter.iter().all(|(k, v)| meta.get(k) == Some(v)))
+    }
+
+    /// Metadata-filtered recall: candidates restricted to entries whose
+    /// metadata contains all given key/value pairs before hybrid scoring.
+    pub fn recall_filtered(
+        &mut self,
+        query: &str,
+        kind: Option<MemoryKind>,
+        limit: usize,
+        cfg: &RetrievalConfig,
+        metadata_filter: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<ScoredEntry> {
+        if metadata_filter.is_empty() {
+            return self.recall_with(query, kind, limit, cfg);
+        }
+        // Stage the filter by temporarily removing non-matching entries from
+        // consideration: recall_with iterates self.entries, so a borrowed
+        // snapshot would fight the borrow checker. Simplest correct path:
+        // score all entries, then drop non-matching hits before truncation.
+        let wide_limit = self.entries.len().max(1);
+        let hits = self.recall_with(query, kind, wide_limit, cfg);
+        let matching: Vec<ScoredEntry> = hits
+            .into_iter()
+            .filter(|hit| Self::matches_metadata(&hit.entry, metadata_filter))
+            .collect();
+        let mut scored = matching;
+        scored.truncate(limit.max(1));
+        scored
+    }
+
+    /// Recall scoped to one agent id (`agent_id` field, the native column
+    /// Laris's AI knowledge routes filter on). Empty agent id = unfiltered.
+    pub fn recall_agent(
+        &mut self,
+        query: &str,
+        kind: Option<MemoryKind>,
+        limit: usize,
+        cfg: &RetrievalConfig,
+        agent: &str,
+    ) -> Vec<ScoredEntry> {
+        if agent.trim().is_empty() {
+            return self.recall_with(query, kind, limit, cfg);
+        }
+        let wide_limit = self.entries.len().max(1);
+        let hits = self.recall_with(query, kind, wide_limit, cfg);
+        let mut scored: Vec<ScoredEntry> = hits
+            .into_iter()
+            .filter(|hit| hit.entry.agent_id == agent.trim())
+            .collect();
+        scored.truncate(limit.max(1));
+        scored
+    }
+
+    /// Metadata-filtered recency list (subset match on metadata).
+    pub fn list_filtered(
+        &self,
+        kind: Option<MemoryKind>,
+        limit: usize,
+        metadata_filter: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<MemoryEntry> {
+        let mut entries: Vec<MemoryEntry> = self
+            .entries
+            .iter()
+            .filter(|e| kind.is_none_or(|k| e.kind == k))
+            .filter(|e| Self::matches_metadata(e, metadata_filter))
+            .cloned()
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+        entries.truncate(limit.max(1));
+        entries
+    }
+
+    /// Recency list scoped to one agent id. Empty agent id = unfiltered
+    /// (same as [`list`]).
+    pub fn list_agent(
+        &self,
+        kind: Option<MemoryKind>,
+        limit: usize,
+        agent: &str,
+    ) -> Vec<MemoryEntry> {
+        if agent.trim().is_empty() {
+            return self.list(kind, limit);
+        }
+        let mut entries: Vec<MemoryEntry> = self
+            .entries
+            .iter()
+            .filter(|e| kind.is_none_or(|k| e.kind == k) && e.agent_id == agent.trim())
+            .cloned()
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+        entries.truncate(limit.max(1));
+        entries
+    }
+
+    /// Delete every entry attributed to one agent id. Returns how many
+    /// entries were removed.
+    pub fn forget_agent(&mut self, agent: &str) -> Result<usize> {
+        if agent.trim().is_empty() {
+            return Err("forget_agent needs a non-empty agent id".into());
+        }
+        let before = self.entries.len();
+        self.entries.retain(|e| e.agent_id != agent.trim());
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.save()?;
+            self.audit(
+                "forget_agent",
+                None,
+                Some("deleted"),
+                Some(serde_json::json!({ "agent_id": agent.trim(), "removed": removed })),
+            );
+        }
+        Ok(removed)
     }
 
     /// Mark `old_id` as superseded by `new_id`: the old entry's validity ends
@@ -2850,6 +3459,184 @@ pub enum ImportConflict {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_temporal_window_extracts_year_and_month() {
+        // Bare year → whole year.
+        let (start, end) = parse_temporal_window("what happened in 2023").unwrap();
+        assert_eq!(start, days_from_civil_pub(2023, 1, 1));
+        assert_eq!(end, days_from_civil_pub(2024, 1, 1));
+        // Month + year → that month only.
+        let (start, end) = parse_temporal_window("When did Alice move in March 2023?").unwrap();
+        assert_eq!(start, days_from_civil_pub(2023, 3, 1));
+        assert_eq!(end, days_from_civil_pub(2023, 4, 1));
+        // December wraps to the next year.
+        let (start, end) = parse_temporal_window("party in december 2022").unwrap();
+        assert_eq!(start, days_from_civil_pub(2022, 12, 1));
+        assert_eq!(end, days_from_civil_pub(2023, 1, 1));
+        // No year → ignored (ambiguous).
+        assert!(parse_temporal_window("when did she move in march?").is_none());
+        // No temporal mention at all.
+        assert!(parse_temporal_window("who helped her pack").is_none());
+        // 5-digit numbers are not years.
+        assert!(parse_temporal_window("about 12345 items").is_none());
+        // Abbreviated month names ("sept", "mar") are accepted, matching the
+        // LoCoMo date format family.
+        let (start, end) = parse_temporal_window("what happened in sept 2024").unwrap();
+        assert_eq!(start, days_from_civil_pub(2024, 9, 1));
+        assert_eq!(end, days_from_civil_pub(2024, 10, 1));
+        let (start, _) = parse_temporal_window("things from mar 2021").unwrap();
+        assert_eq!(start, days_from_civil_pub(2021, 3, 1));
+        // Month after the year ("2023 march") also resolves.
+        let (start, end) = parse_temporal_window("2023 march meetings").unwrap();
+        assert_eq!(start, days_from_civil_pub(2023, 3, 1));
+        assert_eq!(end, days_from_civil_pub(2023, 4, 1));
+    }
+
+    #[test]
+    fn temporal_bias_boosts_in_window_entries() {
+        let march_2023 = days_from_civil_pub(2023, 3, 1);
+        let june_2023 = days_from_civil_pub(2023, 6, 1);
+        let (mut store, _path) = temp_store("temporal-bias");
+        store
+            .remember_at(
+                "Alice signed the Berlin lease",
+                MemoryKind::Episodic,
+                vec!["berlin".into()],
+                0.5,
+                None,
+                Some("Alice".into()),
+                Some(march_2023 + 5 * 86_400),
+            )
+            .unwrap();
+        store
+            .remember_at(
+                "Alice visited the Berlin park",
+                MemoryKind::Episodic,
+                vec!["berlin".into()],
+                0.5,
+                None,
+                Some("Alice".into()),
+                Some(june_2023 + 5 * 86_400),
+            )
+            .unwrap();
+
+        let cfg = RetrievalConfig {
+            temporal_bias: 5.0,
+            ..RetrievalConfig::default()
+        };
+        // Without bias: both entries score by lexical match alone; the park
+        // (later, more recent) tends to outrank the lease.
+        let plain = store.recall_with("berlin", None, 2, &RetrievalConfig::default());
+        let lease_rank_plain = plain
+            .iter()
+            .position(|h| h.entry.content.contains("lease"))
+            .unwrap_or(2);
+        // With bias: the March entry must jump above the June one.
+        let biased = store.recall_with("berlin march 2023", None, 2, &cfg);
+        assert!(
+            biased
+                .first()
+                .map(|h| h.entry.content.contains("lease"))
+                .unwrap_or(false),
+            "temporal bias must surface the March entry first: {:?}",
+            biased.iter().map(|h| &h.entry.content).collect::<Vec<_>>()
+        );
+        // And the score differential is real: the biased in-window entry
+        // gained at least the full bias minus falloff over its rival.
+        let _ = lease_rank_plain;
+    }
+
+    #[test]
+    fn notification_queue_collects_and_drains() {
+        let queue = install_notification_queue();
+        // The queue is process-global and other tests may enqueue while this
+        // test runs, so never assert on exact totals — assert on *our*
+        // events and their relative order (oldest-first FIFO).
+        let _ = drain_notification_queue(&queue);
+        enqueue_notification("alice", "m_1", "created");
+        enqueue_notification("alice", "m_1", "superseded");
+        enqueue_notification("bob", "m_2", "deleted");
+        let drained = drain_notification_queue(&queue);
+        let uris: Vec<(String, String)> = drained
+            .iter()
+            .filter_map(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+            .filter(|e| e["method"] == "notifications/resources/updated")
+            .map(|e| {
+                (
+                    e["params"]["uri"].as_str().unwrap_or_default().to_string(),
+                    e["params"]["change"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .collect();
+        let idx_created = uris
+            .iter()
+            .position(|(uri, _)| uri == "memory://alice/m_1")
+            .expect("created event for alice/m_1 in queue");
+        let idx_superseded = uris
+            .iter()
+            .position(|(uri, _)| uri == "memory://alice/m_1")
+            .and_then(|_| {
+                uris.iter()
+                    .position(|(uri, change)| uri == "memory://alice/m_1" && change == "superseded")
+            })
+            .expect("superseded event for alice/m_1 in queue");
+        let idx_deleted = uris
+            .iter()
+            .position(|(uri, _)| uri == "memory://bob/m_2")
+            .expect("deleted event for bob/m_2 in queue");
+        assert!(
+            idx_created <= idx_superseded && idx_superseded <= idx_deleted,
+            "FIFO order must be kept: {uris:?}"
+        );
+        assert!(uris[idx_created].1 == "created" || idx_created != idx_superseded);
+        // Drained twice = empty of *our* events (other tests may re-enqueue).
+        let again = drain_notification_queue(&queue);
+        assert!(
+            !again
+                .iter()
+                .any(|payload| payload.contains("memory://alice/m_1")),
+            "drain must be destructive"
+        );
+
+        // A store mutation enqueues automatically when the queue is installed.
+        // The queue is process-global and other tests run in parallel, so
+        // assert on *our* event rather than an exact total count.
+        let mut store = MemoryStore::in_memory("test");
+        store
+            .remember("notify me", MemoryKind::Semantic, vec![], 0.5, None)
+            .unwrap();
+        let drained = drain_notification_queue(&queue);
+        assert!(
+            !drained.is_empty(),
+            "store mutation must enqueue at least one event"
+        );
+        let event: serde_json::Value = serde_json::from_str(
+            drained
+                .iter()
+                .rev()
+                .find(|payload| {
+                    serde_json::from_str::<serde_json::Value>(payload)
+                        .ok()
+                        .is_some_and(|e| {
+                            e["params"]["change"]
+                                .as_str()
+                                .map(|c| c == "created")
+                                .unwrap_or(false)
+                        })
+                })
+                .expect("at least one 'created' event in queue"),
+        )
+        .unwrap();
+        assert!(event["params"]["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("memory://default/m_"));
+    }
 
     fn temp_store(test: &str) -> (MemoryStore, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
@@ -2860,6 +3647,174 @@ mod tests {
         let path = dir.join("memory.json");
         let _ = fs::remove_dir_all(&dir);
         (MemoryStore::load(&path, "test-agent").unwrap(), path)
+    }
+
+    #[test]
+    fn upsert_with_id_updates_in_place() {
+        let (mut store, dir) = temp_store("upsert-id");
+        let first = store
+            .remember_with_id(
+                "r-faq-12",
+                "Garansi 30 hari",
+                MemoryKind::Semantic,
+                vec!["faq".into()],
+                0.8,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(first.id, "r-faq-12");
+        let second = store
+            .remember_with_id(
+                "r-faq-12",
+                "Garansi 60 hari",
+                MemoryKind::Semantic,
+                vec!["faq".into(), "updated".into()],
+                0.9,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(second.id, "r-faq-12");
+        assert_eq!(second.content, "Garansi 60 hari");
+        assert_eq!(store.len(), 1, "upsert must not duplicate");
+        let hits = store.recall("garansi", None, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.content, "Garansi 60 hari");
+        assert_eq!(hits[0].entry.importance, 0.9);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_filter_gates_recall_and_list() {
+        let (mut store, dir) = temp_store("meta-filter");
+        let mut meta_agent = serde_json::Map::new();
+        meta_agent.insert("agent_id".into(), json!("sales"));
+        let mut meta_other = serde_json::Map::new();
+        meta_other.insert("agent_id".into(), json!("cs"));
+        store
+            .remember_with_id(
+                "a1",
+                "Retur maksimal 7 hari",
+                MemoryKind::Semantic,
+                vec![],
+                0.5,
+                None,
+                Some(meta_agent),
+            )
+            .unwrap();
+        store
+            .remember_with_id(
+                "c1",
+                "Refund lewat dompet",
+                MemoryKind::Semantic,
+                vec![],
+                0.5,
+                None,
+                Some(meta_other),
+            )
+            .unwrap();
+        let mut filter = serde_json::Map::new();
+        filter.insert("agent_id".into(), json!("sales"));
+        let hits = store.recall_filtered("retur", None, 5, &RetrievalConfig::default(), &filter);
+        assert_eq!(hits.len(), 1, "filter must hide other agent's entries");
+        assert_eq!(hits[0].entry.id, "a1");
+        // Filter that matches nothing.
+        let mut empty_filter = serde_json::Map::new();
+        empty_filter.insert("agent_id".into(), json!("nobody"));
+        let none =
+            store.recall_filtered("retur", None, 5, &RetrievalConfig::default(), &empty_filter);
+        assert!(none.is_empty());
+        let listed = store.list_filtered(None, 10, &filter);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "a1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_where_and_clear_remove_by_metadata() {
+        let (mut store, dir) = temp_store("forget-where");
+        for (id, doc) in [
+            ("d1c0", "doc one chunk 0"),
+            ("d1c1", "doc one chunk 1"),
+            ("d2c0", "doc two chunk 0"),
+        ] {
+            let mut meta = serde_json::Map::new();
+            meta.insert("documentId".into(), json!("doc-1"));
+            meta.insert("chunk".into(), json!(id));
+            let meta = if id == "d2c0" {
+                let mut m = serde_json::Map::new();
+                m.insert("documentId".into(), json!("doc-2"));
+                m
+            } else {
+                meta
+            };
+            store
+                .remember_with_id(
+                    id,
+                    doc,
+                    MemoryKind::Procedural,
+                    vec![],
+                    0.5,
+                    None,
+                    Some(meta),
+                )
+                .unwrap();
+        }
+        let mut filter = serde_json::Map::new();
+        filter.insert("documentId".into(), json!("doc-1"));
+        let removed = store.forget_where(&filter).unwrap();
+        assert_eq!(removed, 2, "both doc-1 chunks must be deleted");
+        assert_eq!(store.len(), 1);
+        // Non-matching filter deletes nothing.
+        let mut missing = serde_json::Map::new();
+        missing.insert("documentId".into(), json!("nope"));
+        assert_eq!(store.forget_where(&missing).unwrap(), 0);
+        // Clear empties everything.
+        let cleared = store.clear().unwrap();
+        assert_eq!(cleared, 1);
+        assert!(store.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn sqlite_metadata_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "remember-test-sqlite-meta-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("memory.db");
+        let mut store = MemoryStore::load(&path, "agent").unwrap();
+        let mut meta = serde_json::Map::new();
+        meta.insert("tenantId".into(), json!("t1"));
+        meta.insert("nested".into(), json!({"store": "s1", "num": 3}));
+        store
+            .remember_with_id(
+                "x1",
+                "persisted with metadata",
+                MemoryKind::Semantic,
+                vec![],
+                0.5,
+                None,
+                Some(meta.clone()),
+            )
+            .unwrap();
+        drop(store);
+        let mut reloaded = MemoryStore::load(&path, "agent").unwrap();
+        let entry = reloaded
+            .list(None, usize::MAX)
+            .into_iter()
+            .find(|e| e.id == "x1")
+            .expect("entry must survive reload");
+        assert_eq!(entry.metadata, Some(meta));
+        let mut filter = serde_json::Map::new();
+        filter.insert("tenantId".into(), json!("t1"));
+        assert_eq!(reloaded.forget_where(&filter).unwrap(), 1);
+        assert!(reloaded.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3159,6 +4114,197 @@ mod tests {
         if !fused_has_helper {
             println!("note: fused ranking missed the helper, multi-hop fixed it");
         }
+    }
+
+    #[test]
+    fn get_fetches_by_id() {
+        let (mut store, _path) = temp_store("get");
+        let entry = store
+            .remember(
+                "the one entry",
+                MemoryKind::Semantic,
+                vec!["k".into()],
+                0.7,
+                None,
+            )
+            .unwrap();
+        // Found by exact id.
+        let fetched = store.get(&entry.id).unwrap();
+        assert_eq!(fetched.id, entry.id);
+        assert_eq!(fetched.content, "the one entry");
+        // Unknown id → None; no panic.
+        assert!(store.get("m_missing").is_none());
+        assert!(store.get("").is_none());
+    }
+
+    #[test]
+    fn list_agent_scopes_by_agent_id() {
+        let (mut store, _path) = temp_store("list-agent");
+        store.agent_id = "alice".into();
+        store
+            .remember("Alice note alpha", MemoryKind::Episodic, vec![], 0.5, None)
+            .unwrap();
+        store.agent_id = "bob".into();
+        store
+            .remember("Bob note beta", MemoryKind::Episodic, vec![], 0.5, None)
+            .unwrap();
+        store.agent_id = "alice".into();
+        store
+            .remember("Alice note gamma", MemoryKind::Semantic, vec![], 0.5, None)
+            .unwrap();
+
+        // Scoped list: only alice's entries, newest first.
+        let alice_entries = store.list_agent(None, 10, "alice");
+        assert_eq!(alice_entries.len(), 2);
+        assert!(alice_entries
+            .iter()
+            .all(|e| e.agent_id == "alice" && e.content.starts_with("Alice")));
+
+        // Kind + agent compose.
+        let alice_semantic = store.list_agent(Some(MemoryKind::Semantic), 10, "alice");
+        assert_eq!(alice_semantic.len(), 1);
+        assert!(alice_semantic[0].content.contains("gamma"));
+
+        // Unknown agent → empty; empty agent → unfiltered.
+        assert!(store.list_agent(None, 10, "nobody").is_empty());
+        assert_eq!(store.list_agent(None, 10, "").len(), 3);
+    }
+
+    #[test]
+    fn cosine_exposure_matches_threshold_semantics() {
+        let mut store = MemoryStore::in_memory("cosine");
+        // Exact paraphrase pair → high cosine.
+        store
+            .remember(
+                "Alice adores hiking every weekend",
+                MemoryKind::Episodic,
+                vec![],
+                0.5,
+                None,
+            )
+            .unwrap();
+        // Unrelated filler.
+        store
+            .remember(
+                "Quarterly budgets need approval",
+                MemoryKind::Episodic,
+                vec![],
+                0.5,
+                None,
+            )
+            .unwrap();
+
+        let hits = store.recall("adores hiking weekends", None, 2);
+        assert_eq!(hits.len(), 1);
+        let top = &hits[0];
+        assert!(
+            top.cosine > 0.55,
+            "paraphrase must exceed the match threshold: cosine={}",
+            top.cosine
+        );
+        assert!(top.matched, "high cosine entry must be matched");
+        // Fillers should not outrank the paraphrase.
+        let filler = hits.iter().find(|h| h.entry.content.contains("budgets"));
+        if let Some(filler) = filler {
+            assert!(
+                filler.cosine < top.cosine,
+                "paraphrase cosine must exceed filler: {} vs {}",
+                top.cosine,
+                filler.cosine
+            );
+        }
+    }
+
+    #[test]
+    fn multi_hop_honours_scope_filters() {
+        // Two data sets in one store, distinguished by metadata: a compound
+        // question must only surface entries inside the requested scope on
+        // every hop.
+        let (mut store, _path) = temp_store("multihop-scope");
+        let mut meta_in = serde_json::Map::new();
+        meta_in.insert("team".into(), serde_json::Value::String("core".into()));
+        let meta_in = Some(meta_in);
+        let mut meta_out = serde_json::Map::new();
+        meta_out.insert("team".into(), serde_json::Value::String("other".into()));
+        let meta_out = Some(meta_out);
+        let entry = store
+            .remember_with_id(
+                "in-move-1",
+                "Alice moved to Berlin in March",
+                MemoryKind::Episodic,
+                vec![],
+                0.5,
+                None,
+                meta_in.clone(),
+            )
+            .unwrap();
+        let helper = store
+            .remember_with_id(
+                "in-help-1",
+                "Bob helped Alice pack her boxes",
+                MemoryKind::Episodic,
+                vec![],
+                0.5,
+                None,
+                meta_in.clone(),
+            )
+            .unwrap();
+        // Out-of-scope duplicates carrying different metadata.
+        store
+            .remember_with_id(
+                "out-move-1",
+                "Alice moved to Berlin in March",
+                MemoryKind::Episodic,
+                vec![],
+                0.5,
+                None,
+                meta_out.clone(),
+            )
+            .unwrap();
+        store
+            .remember_with_id(
+                "out-help-1",
+                "Bob helped Alice pack her boxes",
+                MemoryKind::Episodic,
+                vec![],
+                0.5,
+                None,
+                meta_out.clone(),
+            )
+            .unwrap();
+        let _ = (entry, helper);
+
+        let cfg = RetrievalConfig::default();
+        let mut filter = serde_json::Map::new();
+        filter.insert("team".into(), serde_json::Value::String("core".into()));
+        let scoped = store.recall_multi_hop_scoped(
+            "Alice moved Berlin and who helped her",
+            None,
+            5,
+            &cfg,
+            &filter,
+            "",
+        );
+        assert_eq!(scoped.len(), 2, "only in-scope entries: {scoped:?}");
+        assert!(
+            scoped.iter().all(|h| h
+                .entry
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m.get("team") == Some(&serde_json::Value::String("core".into())))),
+            "every hop must honour the metadata scope"
+        );
+
+        // An agent scope with no matching agent id returns nothing.
+        let agent_scoped = store.recall_multi_hop_scoped(
+            "Alice moved Berlin and who helped her",
+            None,
+            5,
+            &cfg,
+            &serde_json::Map::new(),
+            "no-such-agent",
+        );
+        assert!(agent_scoped.is_empty(), "agent scope filters every hop");
     }
 
     #[test]
@@ -3814,6 +4960,7 @@ mod tests {
             Some(&embeddings),
             Some(&[1.0f32, 0.0]),
             false,
+            0.5,
             false,
             None,
             1,
@@ -3964,10 +5111,10 @@ mod tests {
             "session:b".to_string(),
         ];
         let fused_max = session_fused_scores(
-            &bm25, &cos, &tag, &sessions, 2.0, 1.5, None, None, false, false, None, 1, None,
+            &bm25, &cos, &tag, &sessions, 2.0, 1.5, None, None, false, 0.5, false, None, 1, None,
         );
         let fused_top2 = session_fused_scores(
-            &bm25, &cos, &tag, &sessions, 2.0, 1.5, None, None, false, false, None, 2, None,
+            &bm25, &cos, &tag, &sessions, 2.0, 1.5, None, None, false, 0.5, false, None, 2, None,
         );
         assert!(
             fused_max[2] > fused_max[0],

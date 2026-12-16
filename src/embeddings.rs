@@ -178,10 +178,10 @@ impl HttpEmbedder {
             .map(|t| {
                 // BGE-class models train at 512 tokens and llama.cpp's
                 // embedding path asserts above that (observed crashes at
-                // ~515 positions with dense token text). 450 chars keeps
-                // even token-dense inputs near ~225 tokens, safely under.
-                if t.chars().count() > 450 {
-                    t.chars().take(450).collect()
+                // ~515 positions with dense token text). 300 chars keeps
+                // even token-dense inputs near ~150 tokens, safely under.
+                if t.chars().count() > 300 {
+                    t.chars().take(300).collect()
                 } else {
                     t.clone()
                 }
@@ -229,9 +229,17 @@ impl Embedder for HttpEmbedder {
             .and_then(|v| v.parse().ok())
             .unwrap_or(4)
             .clamp(1, 8);
+        // Texts per HTTP request. Default 4 (the llama-server Vulkan
+        // stability limit); hosted OpenAI-compatible APIs accept far
+        // larger batches — raise via REMEMBER_EMBED_CHUNK there.
+        let chunk_size: usize = std::env::var("REMEMBER_EMBED_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .clamp(1, 256);
         if workers <= 1 || texts.len() <= 8 {
             let mut out = Vec::with_capacity(texts.len());
-            for chunk in texts.chunks(8) {
+            for chunk in texts.chunks(chunk_size) {
                 out.extend(self.embed_chunk(chunk)?);
             }
             return Ok(out);
@@ -245,7 +253,7 @@ impl Embedder for HttpEmbedder {
                 scope.spawn(move || {
                     let mut vectors = Vec::with_capacity(group.len());
                     let mut result: std::result::Result<(), String> = Ok(());
-                    for chunk in group.chunks(8) {
+                    for chunk in group.chunks(chunk_size) {
                         match self.embed_chunk(chunk) {
                             Ok(chunk_vectors) => vectors.extend(chunk_vectors),
                             Err(e) => {

@@ -100,6 +100,331 @@ fn bench_on_sample_locomo() {
 }
 
 #[test]
+fn bench_reader_mode_validation() {
+    let dir = temp_dir("reader-mode-validation");
+    let db = dir.join("memory.json");
+    let dataset = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample_locomo.json");
+    let dataset = dataset.to_str().unwrap();
+
+    let bogus = Command::new(bin())
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "bench",
+            "--dataset",
+            dataset,
+            "--format",
+            "locomo",
+            "--reader",
+            "extractive",
+            "--reader-mode",
+            "bogus",
+        ])
+        .output()
+        .expect("run remember");
+    assert!(!bogus.status.success(), "bogus reader-mode must fail");
+    let stderr = String::from_utf8_lossy(&bogus.stderr);
+    assert!(stderr.contains("unknown --reader-mode"), "{stderr}");
+
+    let mismatch = Command::new(bin())
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "bench",
+            "--dataset",
+            dataset,
+            "--format",
+            "locomo",
+            "--reader",
+            "extractive",
+            "--reader-mode",
+            "timeline",
+        ])
+        .output()
+        .expect("run remember");
+    assert!(
+        !mismatch.status.success(),
+        "prompt style needs --reader llm"
+    );
+    let stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(stderr.contains("only applies to --reader llm"), "{stderr}");
+}
+
+/// Spawn a local OpenAI-compatible mock that answers `count` requests with
+/// `Final: test answer` and returns the captured request bodies.
+#[cfg(feature = "llm")]
+fn spawn_mock_llm(count: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 16384];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(header_end) = text.find("\r\n\r\n") {
+                    let length = text
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l.split(':').nth(1))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_string();
+            let body_start = text.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+            bodies.push(text[body_start..].to_string());
+            let response = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n\
+                            {\"choices\":[{\"message\":{\"content\":\"Final: test answer\"}}]}";
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        bodies
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    (format!("http://127.0.0.1:{port}"), handle)
+}
+
+#[cfg(feature = "llm")]
+#[test]
+fn bench_llm_reader_mode_and_env_are_reflected_in_config() {
+    let dir = temp_dir("llm-reader-mode");
+    let db = dir.join("memory.json");
+    let dataset = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample_locomo.json");
+
+    // 1. --reader-mode temporal sets the prompt style without any env var,
+    //    and the report config names the prompt that actually ran.
+    let (base, server) = spawn_mock_llm(4);
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "bench",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--format",
+            "locomo",
+            "--reader",
+            "llm",
+            "--reader-mode",
+            "temporal",
+            "--topk",
+            "3",
+        ])
+        .env("REMEMBER_LLM_BASE_URL", &base)
+        .env("REMEMBER_LLM_MODEL", "mock")
+        .env("REMEMBER_LLM_API_KEY", "test")
+        .env_remove("REMEMBER_READER_PROMPT")
+        .output()
+        .expect("run remember");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("reader=temporal"), "{stdout}");
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 4);
+    assert!(
+        bodies[0].contains("never guess a date"),
+        "temporal prompt reached the model: {}",
+        bodies[0]
+    );
+
+    // 2. REMEMBER_READER_PROMPT without the flag is also reported truthfully.
+    let (base, server) = spawn_mock_llm(4);
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "bench",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--format",
+            "locomo",
+            "--reader",
+            "llm",
+            "--topk",
+            "3",
+        ])
+        .env("REMEMBER_LLM_BASE_URL", &base)
+        .env("REMEMBER_LLM_MODEL", "mock")
+        .env("REMEMBER_LLM_API_KEY", "test")
+        .env("REMEMBER_READER_PROMPT", "timeline")
+        .output()
+        .expect("run remember");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("reader=timeline"), "{stdout}");
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 4);
+    assert!(
+        bodies[0].contains("oldest to newest"),
+        "timeline prompt reached the model: {}",
+        bodies[0]
+    );
+}
+
+#[test]
+fn doctor_passes_on_fresh_and_populated_stores() {
+    let dir = temp_dir("doctor-ok");
+    let db = dir.join("memory.json");
+
+    let out = run(&db, &["doctor"]);
+    assert!(out.contains("doctor: all checks passed"), "{out}");
+
+    run(&db, &["add", "doctor probe memory"]);
+    let out = run(&db, &["doctor"]);
+    assert!(out.contains("store-dup-ids"), "{out}");
+    assert!(out.contains("doctor: all checks passed"), "{out}");
+}
+
+#[test]
+fn doctor_fails_with_exit_1_on_corrupt_store() {
+    let dir = temp_dir("doctor-fail");
+    let db = dir.join("memory.json");
+    run(&db, &["add", "will be corrupted"]);
+
+    // Corrupt the store on purpose.
+    fs::write(&db, "{not json").unwrap();
+
+    let output = Command::new(bin())
+        .arg("--db")
+        .arg(&db)
+        .args(["doctor"])
+        .output()
+        .expect("run remember");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "must exit non-zero: {stdout}");
+    assert!(stdout.contains("[fail] store-load"), "{stdout}");
+}
+
+#[test]
+fn doctor_json_output_is_parseable_and_carries_exit_code() {
+    let dir = temp_dir("doctor-json");
+    let db = dir.join("memory.json");
+    run(&db, &["add", "doctor json probe"]);
+
+    let out = run(&db, &["doctor", "--json"]);
+    let value: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+    let findings = value["findings"].as_array().expect("findings array");
+    assert!(
+        findings
+            .iter()
+            .all(|f| f["check"].is_string() && f["status"].is_string() && f["detail"].is_string()),
+        "{value}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["check"] == "store-load" && f["status"] == "ok"),
+        "{value}"
+    );
+}
+
+#[test]
+fn doctor_warns_on_stale_tmp_files() {
+    let dir = temp_dir("doctor-tmp");
+    let db = dir.join("memory.json");
+    run(&db, &["add", "tmp leftover probe"]);
+    fs::write(dir.join("memory.json.tmp"), "stale save").unwrap();
+
+    let out = run(&db, &["doctor"]);
+    assert!(out.contains("[warning] tmp-leftovers"), "{out}");
+    assert!(out.contains("memory.json.tmp"), "{out}");
+}
+
+#[test]
+fn compare_builds_table_from_saved_reports() {
+    let dir = temp_dir("compare");
+    let db = dir.join("memory.json");
+    let dataset = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample_locomo.json");
+
+    // Two runs with one differing knob each, saved to distinct files.
+    let a = run(
+        &db,
+        &[
+            "bench",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--format",
+            "locomo",
+            "--reader",
+            "extractive",
+            "--topk",
+            "3",
+            "--out",
+            dir.join("a.json").to_str().unwrap(),
+        ],
+    );
+    assert!(a.contains("format: locomo"), "{a}");
+    let b = run(
+        &db,
+        &[
+            "bench",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--format",
+            "locomo",
+            "--reader",
+            "extractive",
+            "--topk",
+            "3",
+            "--temporal-bias",
+            "4",
+            "--out",
+            dir.join("b.json").to_str().unwrap(),
+        ],
+    );
+    assert!(b.contains("format: locomo"), "{b}");
+
+    // Compare by config (must show both tbias values).
+    let table = run(
+        &db,
+        &[
+            "compare",
+            dir.join("a.json").to_str().unwrap(),
+            dir.join("b.json").to_str().unwrap(),
+        ],
+    );
+    assert!(table.contains("variant"), "{table}");
+    assert!(table.contains("tbias=0"), "{table}");
+    assert!(table.contains("tbias=4"), "{table}");
+    assert!(table.contains("R@k"), "{table}");
+
+    // Compare by file name (--key name uses the file stem). Rows are
+    // whitespace-padded, so match the stem as a whole word.
+    let by_name = run(
+        &db,
+        &[
+            "compare",
+            "--key",
+            "name",
+            dir.join("a.json").to_str().unwrap(),
+            dir.join("b.json").to_str().unwrap(),
+        ],
+    );
+    let stem_lines: Vec<&str> = by_name
+        .lines()
+        .filter(|l| l.starts_with("a ") || l.starts_with("b "))
+        .collect();
+    assert_eq!(stem_lines.len(), 2, "both stems must appear: {by_name}");
+}
+
+#[test]
 fn rune_script_can_use_memory_api() {
     let dir = temp_dir("script");
     let db = dir.join("memory.json");

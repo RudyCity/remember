@@ -42,7 +42,10 @@ binary dan satu file JSON.
   (`serve --reflect-every-secs N`), dengan jadwal per-tenant `schedule.json`.
 - **Subscribe per-entry** — `resources/subscribe` + SSE filter
   `?subscribe=memory://<tenant>/<id>` memberi notifikasi `created` /
-  `superseded` / `deleted` per entry lewat stream, sesuai spec MCP.
+  `superseded` / `deleted` per entry lewat stream, sesuai spec MCP; dengan
+  `client` id, daftar subscribe tersimpan dan di-restore otomatis
+  (`?client=`) lintas restart server. Stdio transport ikut push notification
+  per-entry via `REMEMBER_STDIO_NOTIFY=1` (notification line di stdout).
 - **Dedup tulis** — `add` teks yang mirip (cosine ≥ 0,92, diatur
   `REMEMBER_DEDUP_COS`) me-merge tag ke entry lama alih-alih menduplikasi.
 - **Multi-hop recall** — pertanyaan majemuk dipecah per hop dan hasilnya
@@ -54,7 +57,8 @@ binary dan satu file JSON.
   jadi CLI dan server bisa menulis ke store yang sama tanpa kehilangan tulisan.
 - **Audit log** — `REMEMBER_AUDIT=1` merekam semua mutasi (CLI, Rune, stdio,
   HTTP) ke JSONL append-only, dengan seq berlanjut lintas restart dan
-  replay untuk disaster recovery.
+  replay untuk disaster recovery; baca kembali via tool MCP
+  `remember_audit` (filter tool/limit/since_seq untuk polling).
 - **Skala besar (SQLite)** — `--features sqlite` + path `.db`: incremental
   UPSERT + WAL, FTS5 prefilter, hapus entry ikut membersihkan index.
 - **Ringan** — dependensi inti hanya `rune` 0.14.2 + `rune-modules` 0.14.2
@@ -123,7 +127,7 @@ Commands:
 |---|---|
 | `add <text...>` | Simpan satu memory. Alias lama `remember` tetap diterima. Near-duplikat (cosine ≥ 0,92) di-merge; `--no-dedup` memaksa simpan. |
 | `recall <query...>` | Cari memory yang cocok, terurut skor tertinggi. Kosongkan query untuk yang terbaru saja — gunakan `list` untuk itu. `--multi-hop` memecah pertanyaan majemuk jadi sub-query dan menggabungkan buktinya. |
-| `list` | Tampilkan entry terbaru dulu. |
+| `list` | Tampilkan entry terbaru dulu. `--agent ID` membatasi ke satu agent id. |
 | `get <id>` | Tampilkan satu entry utuh berdasarkan id (termasuk speaker/tanggal kejadian). |
 | `forget <id>` | Hapus satu entry berdasarkan ID (terlihat di output `recall`/`list`). |
 | `stats` | Total entry dan jumlah per jenis. |
@@ -134,6 +138,7 @@ Commands:
 | `import <path.jsonl>` | Muat entry JSONL hasil `export`. `--on-conflict skip` (default) menjaga entry lokal; `overwrite` menimpanya. |
 | `serve` | Jalankan server MCP di stdio (lihat bagian di atas). |
 | `tenants list/delete` | Kelola tenant multi-tenant. |
+| `doctor` | Diagnostik offline baca-saja: integritas store (duplikat id, rantai supersede, TTL, timestamp masa depan, konten kosong, model embedding campuran, sisa `.tmp`), file tenant, kontinuitas seq audit + baris audit rusak, tokens.json/subscriptions.json/schedule.json, override env retrieval yang tidak valid, kesesuaian backend (.db vs feature sqlite), ruang disk bebas (<100 MiB = fail, <1 GiB = warning). Exit 1 bila ada yang gagal — bisa dipakai sebagai gate cron/CI. `--json` mengeluarkan findings sebagai JSON untuk dashboard CI. |
 | `run <script.rn>` | Jalankan script Rune (script harus mendefinisikan `pub fn main()`). |
 
 Opsi:
@@ -160,6 +165,7 @@ Nilai lama `$AGENT_MEMORY_DB` masih diterima sebagai fallback untuk `--db`.
    - **BM25** atas token konten (+token speaker bila ada): token langka (IDF tinggi) yang cocok menyumbang lebih besar; token yang muncul di hampir semua entry hampir tidak berpengaruh
    - token query cocok di **tag**: bonus +1,5 per token
    - **cosine** × 2,0 dari provider embedding yang dipilih `--embedding`: default `hash` (feature-hashing lokal), atau `gemma-q4` — EmbeddingGemma 300M 4-bit lokal (fitur `embeddings`)
+   - hasil recall MCP/REST menyertakan `cosine` per entry (raw similarity 0..1, dibulatkan 3 desimal) sehingga klien bisa threshold atau debug sinyal semantik tanpa re-embed
    - **importance** × 0,5, **recency** meluruh eksponensial terhadap waktu kejadian (umur 30 hari ≈ ×0,37), dan bonus kecil dari **access count**
 3. Entry lolos bila ada token yang cocok, atau kemiripan embedding ≥ 0,55 (kecuali query kosong).
 
@@ -275,7 +281,9 @@ Letakkan `schedule.json` di tenants-root untuk mengatur refleksi per tenant:
 - `threshold` dan `prune_after_days` menimpa default refleksi untuk tenant
   tersebut (tenant dengan banyak percakapan bisa pakai threshold rendah
   tanpa memengaruhi tenant lain).
-- File dibaca ulang tiap pass — perubahan aktif tanpa restart. Tenant id
+- File dibaca ulang hanya saat file berubah (fingerprint mtime+size) —
+  edit `schedule.json` saat server berjalan diterapkan pada pass berikutnya
+  tanpa restart, tanpa biaya baca/parse tiap pass. Tenant id
   yang tidak valid ditolak saat load.
 
 Fakta hasil konsolidasi diberi tag `consolidated` dan menggabungkan tag entry
@@ -306,7 +314,69 @@ hanya dicatat ke stderr.
 Log ini juga bisa **direplay**: `remember::audit::replay` membangun ulang
 store dari log (id lama dipetakan ke id replay), berguna untuk disaster
 recovery dan verifikasi bahwa log adalah superset dari semua mutasi store.
-Lihat `remember::audit` untuk API lengkap.
+
+**Baca via MCP**: tool `remember_audit` mengembalikan event log satu tenant
+dari kedua transport (stdio dan HTTP) — argumen `tenant`, `limit` (tail N
+terbaru, default 50), `tool` (filter nama tool), dan `since_seq` (hanya event
+dengan seq lebih besar, untuk polling inkremental):
+
+```json
+{"name": "remember_audit", "arguments": {"tenant": "live", "since_seq": 42, "limit": 100}}
+```
+
+Klien agent bisa mem-poll log dengan `since_seq` untuk mengikuti mutasi
+secara polling tanpa membuka SSE stream.
+
+**Push notification di stdio**: `remember serve` dengan env
+`REMEMBER_STDIO_NOTIFY=1` menulis `notifications/resources/updated` ke
+stdout (satu baris JSON per perubahan, interleave di antara response) untuk
+setiap mutasi entry. Sesuai JSON-RPC, klien stdio memang harus menoleransi
+notification yang datang di antara response — yang ini kini benar-benar
+dipakai untuk push per-entry:
+
+```
+{"id":1,"result":...}                                          ← response add 1
+{"jsonrpc":"2.0","method":"notifications/resources/updated",
+ "params":{"uri":"memory://nt/m_...","change":"created"}}       ← push
+{"id":2,"result":...}                                          ← response add 2
+{"jsonrpc":"2.0","method":"notifications/resources/updated",
+ "params":{"uri":"memory://nt/m_...","change":"created"}}
+```
+
+## Kelola token (auth CLI)
+
+`remember auth` mengelola `tokens.json` dari baris perintah — tanpa edit file
+manual:
+
+```sh
+remember auth grant web-token alice,work      # tenant list + (opsional kuota)
+remember auth list                            # tampil semua token + grants
+remember auth rotate web-token                # token baru 64-hex, lama mati seketika
+remember auth revoke web-token                # hapus token
+```
+
+Rotasi mengganti kunci token dengan grants yang sama; token lama berhenti
+bekerja pada request berikutnya (file dibaca ulang tiap request). Token yang
+digenerate panjangnya 64 karakter hex. Token ini menggating MCP HTTP
+(`Authorization: Bearer`) dan stdio (`REMEMBER_TOKEN`), dan argumen
+`max_entries` di `tokens.json` bisa ditambah manual untuk kuota tulis.
+
+Setiap perubahan token tercatat di **audit log khusus token**:
+`<tenants-root>/audit/auth.jsonl` — append-only, seq berlanjut lintas
+restart, satu baris per grant/revoke/rotate dengan `actor: "cli"`:
+
+```json
+{"ts":1797328590,"seq":1,"action":"grant","token":"ops-token","tenants":["alice","work"],"actor":"cli"}
+{"ts":1797328590,"seq":2,"action":"rotate","token":"ops-token","new_token":"ff8ac9…","tenants":["alice","work"],"actor":"cli"}
+{"ts":1797328614,"seq":3,"action":"revoke","token":"ff8ac9…","tenants":[],"actor":"cli"}
+```
+
+Catatan keamanan: event `rotate` mencantumkan `new_token` (kredensial baru
+yang baru saja diterima operator), jadi log ini memuat satu live secret —
+perlakukan file `audit/auth.jsonl` setara dengan `tokens.json` saat
+membagikannya. Event `subscribe`/`unsubscribe` (client id + tenant,
+`actor: "mcp"`) juga masuk ke log yang sama saat klien persisten
+mengubah subscription-nya lewat HTTP dispatcher.
 
 ## Multi-tenant
 
@@ -394,6 +464,13 @@ data: {"jsonrpc":"2.0","method":"notifications/resources/updated",
        "params":{"uri":"memory://live/m_6b20f159_0_710ffa94","change":"superseded"}}
 ```
 
+**Persistensi subscription**: sertakan `"client": "<id>"` pada
+`resources/subscribe`/`unsubscribe` — daftar URI tersimpan di
+`<tenants-root>/subscriptions.json` (atomik, tmp+rename). Setelah server
+di-restart, klien cukup membuka kembali stream dengan `?client=<id>` dan
+server memuat ulang daftar URI-nya dari disk — tidak perlu subscribe ulang
+satu per satu. `unsubscribe` terakhir menghapus client entry dari file.
+
 ### Auth per-tenant (tokens.json)
 
 Di atas token server-wide, letakkan `tokens.json` di tenants-root untuk
@@ -420,15 +497,20 @@ ke env `REMEMBER_TENANT`, lalu `"default"`.
 
 | Tool | Argumen | Fungsi |
 |---|---|---|
-| `remember_add` | `content`, `kind?`, `tags?`, `importance?`, `ttl_seconds?`, `tenant?` | Simpan memory; near-duplikat (cosine ≥ 0,92) di-merge, bukan diduplikasi. |
-| `remember_recall` | `query`, `kind?`, `limit?`, `tenant?` | Recall hybrid, terurut skor. |
+| `remember_add` | `content`, `kind?`, `tags?`, `importance?`, `ttl_seconds?`, `id?`, `metadata?`, `agent?`, `tenant?` | Simpan memory; near-duplikat (cosine ≥ 0,92) di-merge, bukan diduplikasi. Dengan `id` eksplisit: upsert deterministik — id sama mengganti entry lama (dedup cosine dilewati). `metadata` (object) dan `agent` (attribution `agent_id`) ikut tersimpan. |
+| `remember_recall` | `query`, `kind?`, `limit?`, `agent?`, `filter?`, `tenant?` | Recall hybrid, terurut skor. `agent` menyaring kolom `agent_id`; `filter` (object) menyaring metadata (subset-match). |
 | `remember_recall_multi_hop` | `query`, `kind?`, `limit?`, `tenant?` | Recall multi-hop: pertanyaan majemuk dipecah jadi sub-query ("when did X move **and** who helped?"), hasil digabung; entry yang kena lebih dari satu hop dapat bonus. |
-| `remember_list` | `kind?`, `limit?`, `tenant?` | Entry terbaru dulu. |
+| `remember_list` | `kind?`, `limit?`, `agent?`, `filter?`, `tenant?` | Entry terbaru dulu, opsi filter `agent`/metadata. |
 | `remember_get` | `id`, `tenant?` | Ambil satu entry berdasarkan id. |
 | `remember_forget` | `id`, `tenant?` | Hapus satu entry. |
+| `remember_forget_where` | `filter`, `tenant?` | Hapus massal semua entry yang metadata-nya memuat semua pasangan key/value filter (cascade delete per documentId/productId/sourceId). |
+| `remember_forget_agent` | `agent`, `tenant?` | Hapus massal semua entry milik satu agent id. |
+| `remember_clear` | `tenant?` | Kosongkan seluruh store satu tenant; kembalikan jumlah yang dihapus. |
 | `remember_supersede` | `old_id`, `new_id`, `tenant?` | Koreksi bi-temporal tanpa menghapus. |
 | `remember_consolidate` | `threshold?`, `max_clusters?`, `session_scoped?`, `tenant?` | Distil klaster entry episodic/working yang mirip jadi satu fakta semantic, lalu supersede asalnya (lihat [Konsolidasi](#konsolidasi-memory)). |
 | `remember_stats` | `tenant?` | Total + jumlah per kind. |
+| `remember_doctor` | `tenant?` | Diagnostik self-check deployment (baca-saja): integritas store, file tenant, audit, sidecar, env, ruang disk. Mengembalikan `healthy` + findings `[ok]/[warning]/[fail]` — agent di lapangan bisa mengecek kesehatan deployment tanpa akses shell. |
+| `remember_audit` | `tenant?`, `limit?`, `tool?`, `since_seq?` | Baca audit log tenant (tail N terbaru; filter tool/seq untuk polling inkremental). |
 | `remember_reflect` | `threshold?`, `prune_after_days?`, `dry_run?`, `tenant?` | Pass pemeliharaan: konsolidasi + hard-delete entry superseded yang tua. |
 
 Resource MCP: `stats://<tenant>` (via `resources/list` / `resources/read`)
@@ -437,6 +519,45 @@ didukung: `initialize`, `ping`. Notification (`notifications/initialized`,
 `cancelled`) diterima tanpa balasan; batch JSON-RPC (array of requests)
 dijawab sebagai batch. Unknown tool → error tool `-32603`; unknown method →
 `-32601`.
+
+## REST surface (HTTP, tanpa handshake MCP)
+
+Untuk aplikasi (adapter Bun/Node dsb.) yang tidak butuh protokol MCP, server
+HTTP (`remember serve --http`) juga memuka API plain-JSON yang sama pada
+endpoint `/v1/*` — token bearer sama, aturan per-tenant auth + write quota
+sama, dan semua mutasi tetap ter-audit + mendorong SSE event. Tidak ada
+sesi `Mcp-Session-Id`; satu request, satu JSON balasan.
+
+| Endpoint | Body / Query | Balasan |
+|---|---|---|
+| `POST /v1/memory` | `{tenant?, id?, agent?, content, kind?, tags?, importance?, metadata?, ttlSeconds?}` | Entry tersimpan (id eksplisit = upsert) |
+| `POST /v1/recall` | `{tenant?, query, kind?, limit?, agent?, filter?}` | `{results: [...]}` terurut skor |
+| `POST /v1/list` | `{tenant?, kind?, limit?, agent?, filter?}` | `{entries: [...]}` terbaru dulu |
+| `POST /v1/forget` | `{tenant?, id}` | `{forgot: true/false}` |
+| `POST /v1/forget-where` | `{tenant?, filter}` | `{deleted: n}` |
+| `POST /v1/forget-agent` | `{tenant?, agent}` | `{deleted: n}` |
+| `POST /v1/clear` | `{tenant?}` | `{deleted: n}` |
+| `POST /v1/supersede` | `{tenant?, old_id, new_id}` | `{superseded: true/false}` |
+| `POST /v1/audit` | `{tenant?, limit?, tool?, since_seq?}` | `{events: [...], log_path}` |
+| `GET /v1/stats?tenant=` | — | `{total, by_kind: {...}}` |
+
+Error REST berbentuk `{"error": "<CODE>", "message": "..."}` dengan status
+HTTP yang sesuai (`400` input tidak valid, `401` token bermasalah, `403`
+tenant tidak diizinkan / kuota habis). `/v1/health` dan `/health` bebas auth.
+
+```sh
+REMEMBER_HTTP_TOKEN=rahasia remember serve --http 0.0.0.0:7650
+
+curl -X POST http://127.0.0.1:7650/v1/memory \
+  -H "Authorization: Bearer rahasia" -H "Content-Type: application/json" \
+  -d '{"tenant":"laris","id":"r-faq-12","agent":"sales",
+       "content":"Garansi produk 30 hari","kind":"semantic",
+       "metadata":{"tenantId":"t1"}}'
+
+curl -X POST http://127.0.0.1:7650/v1/recall \
+  -H "Authorization: Bearer rahasia" -H "Content-Type: application/json" \
+  -d '{"tenant":"laris","query":"garansi","agent":"sales","limit":5}'
+```
 
 ## Scripting dengan Rune
 
@@ -522,6 +643,12 @@ store.forget(&entry.id)?;
 Harness benchmark mengikuti pipeline standar tiga tahap (*indexing →
 retrieval → reading*):
 
+```sh
+# bandingkan beberapa hasil bench secara side-by-side (ablation sweep):
+remember compare tbias-base.json tbias-3.json tbias-5.json
+# label per baris: --key config (default) atau --key name (nama file)
+```
+
 1. **Dataset publik** — LoCoMo (10 percakapan panjang, ~1.540 pertanyaan:
    multi-hop, temporal, open-domain, single-hop, adversarial) dan
    LongMemEval (500 pertanyaan, 5 tipe: single/multi-session, temporal,
@@ -552,6 +679,31 @@ REMEMBER_LLM_API_KEY=... REMEMBER_LLM_MODEL=gpt-4o-mini \
 REMEMBER_LLM_BASE_URL=http://localhost:11434/v1 REMEMBER_LLM_MODEL=llama3.1:8b \
   ./target/release/remember bench \
   --dataset data/locomo10.json --format locomo --reader llm --topk 5
+
+# gaya prompt reader (--features llm): short (default) | evidence | steps | timeline | temporal
+# bisa lewat flag --reader-mode (timeline|temporal) atau env REMEMBER_READER_PROMPT;
+# timeline mengurutkan bukti kronologis oldest-first, temporal meminta ekstraksi
+# pasangan (event, date) sebelum menjawab — untuk soal temporal/multi-hop.
+# Baris config laporan (reader=...) selalu mencerminkan gaya yang benar-benar jalan.
+REMEMBER_READER_PROMPT=timeline ./target/release/remember bench \
+  --dataset data/locomo10.json --format locomo --reader llm --topk 5
+./target/release/remember bench \
+  --dataset data/locomo10.json --format locomo --reader llm \
+  --reader-mode temporal --topk 5
+
+# endpoint OpenRouter: model :free ada di sini; untuk model reasoning,
+# REMEMBER_LLM_REASONING=off mematikan channel reasoning (latensi 20 s -> 1 s)
+REMEMBER_LLM_BASE_URL=https://openrouter.ai/api/v1 \
+REMEMBER_LLM_MODEL=nvidia/nemotron-3.5-lightning:free \
+REMEMBER_LLM_REASONING=off \
+  ./target/release/remember bench \
+  --dataset data/locomo10.json --format locomo --reader llm --topk 20
+
+# dua-pass multi-hop reader: pass 1 menanyakan missing link, pass 2 menjawab
+# dengan rencana itu (butuh --multi-hop agar hop groups terbentuk)
+./target/release/remember bench \
+  --dataset data/locomo10.json --format locomo --reader llm \
+  --reader-mode multi --multi-hop --topk 20
 ```
 
 Server lokal yang kompatibel dengan format OpenAI di atas: Ollama
@@ -594,9 +746,16 @@ GPU lewat ONNX Runtime CUDA EP (`REMEMBER_EMBED_DEVICE=cuda`, butuh
 di PATH) **tidak lebih cepat di mesin uji kami** (RTX 3070 Ti Laptop):
 subset LongMemEval 20 item yang sama menghabiskan 3.336 dtk di CPU dan run
 CUDA tidak kunjung selesai; uji 1 item terisolasi memakan 231 dtk dengan
-GPU hanya 262 MB/22% — graph EmbeddingGemma ter-partisi ke CPU. Jadi
-jalur GPU yang belum terbukti adalah satu-satunya yang tersisa untuk
-embedding neural, dan itu pekerjaan integrasi tersendiri.
+GPU hanya 262 MB/22% — graph EmbeddingGemma ter-partisi ke CPU. Uji ulang
+dengan BGE-base (graph BERT yang seharusnya ramah-CUDA) **dan** cuDNN 9.x
+dari wheel PyPI di PATH pun sama: GPU tetap 259 MB/0% saat proses membakar
+CPU multi-thread — EP-nya gagal engage secara diam-diam di build ini.
+Jalur GPU yang terbukti bekerja di mesin ini hanya llama-server
+(Vulkan) via HTTP, yang untuk embedding sesi langsung terbukti tidak
+stabil pada batch panjang (assert encoder llama.cpp di atas 512 token).
+Uji foreground definitif: BGE-base + CUDA EP + cudart/cublas 12.9 + cuDNN 9
+memakan 577 dtk untuk 2 item LME dengan GPU 252 MB/0% — fallback CPU
+senyap yang terukur, bukan engage yang lambat.
 
 Metrik yang dilaporkan: **retrieval Recall@k** (evidence gold — `dia_id` untuk
 LoCoMo, sesi jawaban untuk LongMemEval — ada di top-k), **QA token-F1** dan
@@ -715,6 +874,65 @@ Cara membaca dengan jujur:
   temporal sama-sama turun) dengan latensi +55%. Prompt engineering pada
   reader kelas ini sudah jenuh — bottleneck-nya kapasitas model, bukan
   format instruksi.
+- Prompt *timeline* (`--reader-mode timeline` atau `REMEMBER_READER_PROMPT=timeline`,
+  --features llm): bukti diurutkan kronologis (oldest-first, stabil) sebelum
+  dikirim ke model, dan prompt meminta daftar peristiwa berurutan tanggal
+  sebelum `Final:`. **DITOLAK**: judge GLM 162/260 = 0,623 vs short 0,685
+  (temporal 19/40 vs 21/40, multi-hop 4/37 vs 7/37) — daftar perantara
+  membuat reader flash-free makin jauh dari jawaban.
+- Prompt *temporal* (`--reader-mode temporal` atau
+  `REMEMBER_READER_PROMPT=temporal`, --features llm): prompt meminta model
+  mengekstrak pasangan `(event, date)` dari bukti, memilih pasangan yang
+  menjawab pertanyaan, lalu menulis `Final: <tanggal>` tanpa boleh menebak
+  tanggal. **DITOLAK**: judge GLM 163/260 = 0,627 vs short 0,685; kategori
+  temporal sendiri justru 13/40 vs short 21/40 (multi-hop satu-satunya
+  yang naik: 10/37 vs 7/37). Token-F1 0,527 / containment 0,427. Ekstraksi
+  pasangan justru mengganggu reader flash-free; mode tetap tersedia
+  sebagai flag eksperimen, default `short`.
+  Receipts: `bench-results/locomo-conv4-glm53-temporal-*`.
+- Reader OpenRouter (`REMEMBER_LLM_BASE_URL=https://openrouter.ai/api/v1`,
+  model free `nvidia/nemotron-3.5-lightning:free`): pada conv-4 held-out
+  (260 soal, retrieval sama dengan run GLM), gaya short token-F1 **0,379**
+  / containment 0,254 dan gaya timeline **0,373** / 0,250 — konsisten dengan
+  temuan GLM bahwa timeline tidak mengalahkan short. `REMEMBER_LLM_REASONING=off`
+  mematikan channel reasoning OpenRouter dan menurunkan latensi
+  ±21 s → ±0,9 s per soal; tanpa itu, model reasoning menaruh jawaban di
+  field `reasoning` (kini di-fallback reader) atau menghabiskan budget di
+  chain-of-thought. Receipts: `bench-results/locomo-conv4-nemotron35-*`.
+  Judge LLM belum dijalankan untuk receipts ini (kuota harian habis) —
+  token-F1 saja, tanpa klaim judge-equivalent. Mode `temporal` terukur
+  dengan model BERBEDA (`meta/muse-ember-1.1:free`, satu-satunya free
+  yang tersisa) dan hasilnya **tidak sebanding**: F1 0,040 karena model
+  itu menjawab meta-language, bukan pertanyaan — receipt
+  `locomo-conv4-muse-ember-temporal-*` adalah bukti infrastruktur reader,
+  bukan perbandingan model. **Update 2026-12-16 (receipt final)**: key
+  TokenRouter kedua dari operator membuat `z-ai/glm-5.3-flash-free` —
+  reader yang SAMA dengan receipts short/timeline/multi GLM — tersedia
+  lagi, dan `temporal` GLM diukur pada conv-4 (260 soal, konfigurasi
+  identik: window=2, dates, top-20, parallel 4). Hasil **DITOLAK
+  sebagai default**: token-F1 0,527 / containment 0,427; judge GLM
+  **163/260 = 0,627** vs short 0,685 — dan di kategori temporal sendiri
+  justru **lebih buruk** (13/40 vs short 21/40; multi-hop naik 10/37
+  vs 7/37, di luar itu turun). Ekstraksi pasangan (event, date) justru
+  mengganggu reader flash-free, konsisten dengan pola bahwa semua
+  variasi prompt (steps/evidence/timeline/temporal) kalah dari `short`
+  — bottleneck kapasitas model, bukan format instruksi. Mode
+  `temporal` tetap tersedia sebagai flag eksperimen, default tetap
+  `short`. Receipts: `bench-results/locomo-conv4-glm53-temporal-*`.
+- **Reader model fallback** (`REMEMBER_LLM_MODEL_FALLBACK="m1,m2"`): saat
+  429/5xx, reader berotasi ke kandidat berikutnya dan model yang terakhir
+  sukses menjadi sticky; HTTP 400 yang menolak field `reasoning` diatasi
+  di dalam request (field dibuang, request langsung diulang). Status code
+  diproses manual (`http_status_as_error(false)`), jadi 429/400/5xx
+  sampai ke logika retry, bukan memutus bench. Ini yang membuat run
+  temporal muse-ember di atas selesai meski primary rate-limited.
+- **Circuit breaker kuota** (reader, 2026-12-16): 3× 429 beruntun
+  meng-arms cooldown 5 menit — request berikutnya error seketika tanpa
+  menyentuh provider, melindungi kuota harian free (1000 request/key)
+  dari badai retry (tercatat: 2.026 request dalam sehari, mayoritas 429).
+  Live smoke: run gagal dalam 11 s, bukan 30 s backoff penuh. Untuk
+  sweep besar, jalankan probe tunggal dulu; kalau 429, tunggu reset —
+  jangan paksa bench.
 - **Ekstraksi fakta atomik oleh LLM saat ingestion DITOLAK**: pada
   percakapan 1, mengganti turn mentah dengan fakta hasil ekstraksi
   menurunkan Recall@20 0,909 → 0,741 dan containment multi-hop
@@ -725,6 +943,33 @@ Cara membaca dengan jujur:
 - Sapuan bobot cosine hashing (0/1/2/4) dan parameter BM25 (k1 0,9–2,2,
   b 0,5–0,9) pada subset 3 percakapan: semuanya datar (±0,6 poin, dalam
   noise) — retrieval leksikal sudah jenuh di pendekatan ini.
+- **Dekomposisi multi-hop** (`--multi-hop`, pecah kueri majemuk jadi
+  sub-query lalu gabungkan): **DITOLAK oleh ablasi** pada subset 3 —
+  retrieval multi-hop identik (0,635 → 0,635 di top-5; 0,784 → 0,784 di
+  top-20) di semua konfigurasi (dengan dan tanpa temporal-bias), kategori
+  lain malah turun ±1 poin. Menegaskan diagnosis: 0,635 (top-5) adalah
+  ceiling retrieval leksikal kategori multi-hop, bukan masalah dekomposisi
+  kueri — bukti dua-hop memang ter-retrieve (0,840@20) dan kegagalannya
+  ada di sintesis reader. Flag dipertahankan untuk eksperimen retrieval
+  lain (mis. dataset yang buktinya tersebar jauh), default mati.
+- **Bias temporal kueri** (`--temporal-bias F` / `REMEMBER_TEMPORAL_BIAS`,
+  default 0 = mati): bila kueri menyebut tahun (dan/atau nama bulan),
+  entry yang `occurred_at`-nya jatuh di jendela itu mendapat bias penuh F
+  dan tetangga bulannya mendapat falloff linear satu bulan.
+  **Ablasi subset 3 percakapan** (window=2, top-5, reader extractive,
+  497 soal): overall Recall@5 naik **0,826 → 0,844** (bias 5), all-gold@5
+  **0,745 → 0,764**, coverage@5 **0,783 → 0,801** — kurva naik cepat lalu
+  saturasi (b1 0,836, b2 0,840, b3 0,842, b5/b8 0,844), tanpa penurunan di
+  seluruh rentang dan latensi setara. Per kategori: single-hop +4,0,
+  adversarial +0,8, temporal +1,1; multi-hop/open-domain datar (kueri
+  mereka jarang menyebut tanggal). **Held-out (percakapan 4–6)
+  mengkonfirmasi**: overall 0,818 → 0,829 (+1,1), temporal +2,2,
+  open-domain +3,1, dan tidak ada kategori yang turun. Konfigurasi top-10
+  yang dipakai run LLM-reader penuh juga naik: overall 0,883 → 0,891,
+  all-gold 0,788 → 0,796. Paling besar yang
+  pernah diukur di retrieval project ini sejak window — diadopsi sebagai
+  rekomendasi `--temporal-bias 5` untuk beban kerja percakapan
+  bertanggal; default tetap 0 agar perilaku terukur tidak berubah diam-diam.
 - EmbeddingGemma Q4 pada konfigurasi pemenang (subset 3): Recall@10
   0,897 vs hashing 0,885 (+1,2; adversarial 0,973, temporal 0,933).
   Konsisten tapi kecil dan mahal latensinya, jadi tetap mode opt-in.
@@ -802,10 +1047,94 @@ reader DeepSeek (0,644), jadi menukar reader antar-model flash gratis
 bukan tuasnya. Reader yang lebih kuat
 (deepseek-v4-pro) dicoba di satu percakapan held-out tetapi tier gratisnya
 kena 429/403 beruntun (160 error tercatat) sehingga bench tidak bisa
-menyelesaikannya — batas operasional jalur gratis, bukan vonis kualitas. Reader GLM pada
+menyelesaikannya — batas operasional jalur gratis, bukan vonis kualitas.
+Percobaan ulang pada paralel 1 pun gagal permanen dengan 403 dari gateway:
+reader di atas kelas flash tidak tersedia pada kunci/tier ini (semua
+model berbayar di katalog TokenRouter menjawab 403
+`insufficient_user_quota` pada kunci ini; hanya tiga model `*-free` yang
+bisa dipakai). Reader lokal Qwen2.5-7B-Instruct Q4_K_M sempat diprobe
+(prefill 7.259 token dalam 5,5 dtk, generasi 12 token/218 ms) tetapi
+run-nya dihentikan atas arahan operator untuk memakai API TokenRouter
+saja, tanpa server lokal. Reader **GLM-5.3-flash-free** pada item
+held-out yang sama (percakapan ke-4, skip 3, 260 soal, top-20,
+window=2, dates) mencapai token-F1 0,569 / containment 0,531 (reader
+DeepSeek pada item yang sama: 0,565 / 0,450), dan dinilai DeepSeek
+(keluarga berbeda): **0,669 overall / 0,603 answerable-only** —
+per kategori: adversarial 0,885, single-hop 0,793, temporal 0,525,
+open-domain 0,364, multi-hop 0,189. Retrieval item ini Recall@20 0,904.
+Receipts: `bench-results/locomo-heldout-conv4-glm53-{report,judge-deepseek}.json`
+dan predictions-nya. Pembanding apel-ke-apel pada item yang sama:
+prediksi reader DeepSeek dinilai GLM mencapai 166/260 = 0,638 overall /
+0,608 answerable-only (multi-hop 7/37 dan temporal 21/40 identik dengan
+reader GLM) — selisih judge pun ±2 poin, jadi tukar reader sesama kelas
+flash-free tetap dalam noise, dan multi-hop tetap bottlenecknya.
+Set held-out 660 soal kemudian dilengkapi dengan reader GLM yang sama
+pada percakapan ke-5–6 (400 soal, token-F1 0,587 / containment 0,620).
+Judge DeepSeek-nya gagal dua kali karena 429 free-tier (parallel 4 dan
+1), jadi penilaian akhir memakai GLM sebagai judge — dengan caveat
+self-family yang terukur di conv-4 sebesar +1,6 poin overall dibanding
+judge DeepSeek (0,685 vs 0,669). Gabungan 660 soal (judge GLM):
+**0,676 overall / 0,640 answerable-only** — adversarial 126/160,
+single-hop 236/280, temporal 53/90, multi-hop 25/98, open-domain 6/32.
+Receipts: `bench-results/locomo-heldout-conv56-glm53-*`. Gaya prompt
+**timeline** (konteks kronologis + daftar event sebelum jawaban) diuji
+pada percakapan ke-4 dengan judge yang sama dan **ditolak**: overall
+162/260 vs gaya short 178/260, multi-hop 4/37 vs 7/37, temporal 19/40
+vs 21/40, token-F1 0,496 vs 0,569 — daftar event perantara hanya
+membuat reader flash-free makin jauh dari jawaban akhir (receipts:
+`locomo-heldout-conv4-glm53-timeline-*`). Reader Nemotron-30B-free sempat dicoba dan kena
+429 beruntun di free-tier sehingga ditinggalkan. Reader GLM pada
 item 1 (dinilai DeepSeek) mencapai 0,698 vs reader DeepSeek 0,663–0,688 —
 dalam noise; menukar reader sesama kelas flash tidak menyelesaikan
 multi-hop (0,375).
+
+**Reader dua-pass multi-hop** (`--reader-mode multi --multi-hop`: pass 1
+menanyakan missing link per hop, pass 2 menjawab dengan rencana + bukti
+dikelompokkan per sub-query; GLM-5.3-flash-free, `max_tokens=512`,
+retry 5x + auto-eskalasi token 2x–4x saat `finish_reason=length`) diuji
+pada held-out conv-4 (260 q) dan **memperbaiki semua kategori
+answerable** dibanding short single-pass: judge GLM **188/260 = 0,723
+overall / 0,749 answerable-only** (short: 178/260 = 0,685 / 0,623);
+multi-hop **15/37** (short 7/37), temporal **33/40** (21/40), single-hop
+96/111 (93/111), open-domain 5/11 (3/11). Judge DeepSeek lintas-keluarga
+mengonfirmasi: **183/260 = 0,704 overall / 0,724 answerable-only** (short
+174/260 = 0,669 / 0,603); multi-hop 12/37, temporal 33/40. Token-F1
+0,502 / containment 0,458 (turun dari 0,569 / 0,531 karena jawaban lebih
+ringkas). Biaya: latensi 15,5 dtk/soal (vs ~0,8 dtk single-pass).
+**Regresi adversarial**: 39/61 vs 54/61 — model mengoreksi premis palsu
+(“itu Joanna, bukan Nate…”) alih-alih abstain, dan judge mengharapkan
+abstention. Receipts: `bench-results/locomo-heldout-conv4-glm53-multi-*`.
+Aturan prompt pass 2 lalu ditambah larangan mengoreksi premis palsu
+(v2) dan diuji ulang pada conv-4 yang sama. **v2 menyelesaikan regresi
+tanpa mengorbankan keuntungan**: judge GLM **209/260 = 0,804 overall /
+0,759 answerable-only** (adversarial pulih 58/61, multi-hop **17/37**,
+temporal 30/40, single-hop 100/111), judge DeepSeek lintas-keluarga
+**201/260 = 0,773 overall / 0,719 answerable-only** (multi-hop 13/37,
+temporal 29/40). Token-F1 0,574 / containment 0,535 (setara baseline
+short). Latensi tetap ~15 dtk/soal. Receipts:
+`bench-results/locomo-heldout-conv4-glm53-multi-v2-*`. Angka overall
+conv-4 ini melampaui Uteke 0,722 pada item held-out yang sama — dengan
+caveat: satu percakapan held-out, single-judge, reader flash-free, dan
+belum equal-k/full-dataset terhadap protokol mereka; kemenangan
+keseluruhan tetap tidak diklaim.
+
+Set held-out penuh 660 soal selesai dengan reader dua-pass v2 yang sama
+(conv-5–6: 400 q, judge GLM **314/400 = 0,785** — adversarial 94/99,
+multi-hop **30/61**, temporal 34/50, single-hop 151/169, open-domain
+5/21; token-F1 0,620 / containment 0,600). **Gabungan 660 soal
+(judge GLM): 523/660 = 0,792 overall / 0,742 answerable-only** —
+adversarial 152/160, single-hop 251/280, multi-hop **47/98**, temporal
+64/90, open-domain 9/32. Dibanding baseline short single-pass pada
+held-out yang sama dan judge yang sama (0,676 overall / 0,640
+answerable / multi-hop 25/98), dua-pass v2 menambah **+11,6 poin
+overall / +10,2 poin answerable / +22 soal multi-hop**. Judge DeepSeek lintas-keluarga
+mengonfirmasi gabungan: **504/660 = 0,764 overall / 0,704
+answerable-only** (multi-hop 37/98, temporal 62/90) — selisih judge
+GLM vs DeepSeek pada set yang sama ±2,9 poin, konsisten dengan bias
+self-family yang terukur sebelumnya. Latensi ~11,5–15 dtk/soal.
+Caveat tetap: single-judge per item, reader flash-free, dan
+belum equal-k/full-dataset terhadap protokol Uteke/Becos. Receipts:
+`bench-results/locomo-heldout-conv56-glm53-multi-v2-*`.
 
 ### LongMemEval-S (session-level, apel-ke-apel dengan Uteke)
 
@@ -841,7 +1170,22 @@ kami ukur (melampaui Uteke 0,876), tetapi strict@10 tetap di bawah mereka
 (`--fusion session-mean`, menggantikan max) ia justru lebih buruk
 (strict@5 0,886, strict@10 0,932) dan di held-out LoCoMo 0,844 — mean
 sebagai pengganti max ditolak; mean sebagai daftar tambahan setengah
-bobotlah yang bekerja. Mengagregasi cosine sesi dengan **jumlah top-2**
+bobotlah yang bekerja. Bobot daftar mean itu kini bisa disapu lewat
+`--sess-mean-weight` (default tetap 0,5 — semua receipts lama terukur
+dengan nilai itu): pada jalur hashing LME-S penuh ia praktis tanpa efek
+(strict@10 0,794/0,796/0,792/0,790/0,786 untuk bobot 0/0,25/0,5/1,0/1,7 —
+monoton turun), mengikuti lemahnya sinyal mean dari vektor hash. Jalur
+neural pengganti server lokal via API (`openai/text-embedding-3-small`
+di TokenRouter, chunk request kini configurable lewat
+`REMEMBER_EMBED_CHUNK`) sempat menjawab satu probe (1536d) sebelum
+kuotanya habis (`403 insufficient_user_quota`, saldo $0.00) — smoke
+bench-nya dihentikan di retry 403, jadi penutupan strict@10 lewat
+embedding API yang lebih kuat menunggu kuota/kredensial. BM25 atas teks sesi gabungan (`--sess-bm25-text`,
+DF level-sesi menggantikan max-entry) juga ditolak: pada 300 soal pertama
+strict@5 0,763 / strict@10 0,877, dan secara matematis mustahil mencapai
+0,952 di strict@10 dari titik itu — run dihentikan di sana dan snapshot
+parsialnya disimpan sebagai receipt. Penggantian sinyal leksikal ke level
+sesi mengencerkan presisi entry yang justru membawa kemenangan di @5. Mengagregasi cosine sesi dengan **jumlah top-2**
 entry (`--sess-topk 2`) juga ditolak keras: strict@5 jatuh ke 0,824 —
 sesi ramai entry biasa-biasa saja jadi terangkat di atas sesi yang
 memegang bukti presisi tunggal. Di held-out LoCoMo ia 0,856, di bawah
@@ -854,7 +1198,29 @@ terburuk (0,833), dan run LME-S-nya terpaksa dihentikan setelah llama-server
 berulang kali crash pada batch embedding panjang (assert encoder di
 n_ubatch) — jalur GPU via server embedding lokal terbukti rapuh pada
 skala ini, berbeda dengan jalur mean-pool dari vektor entry yang sudah
-tersimpan dan stabil selama seluruh rangkaian pengukuran.
+tersimpan dan stabil selama seluruh rangkaian pengukuran. Percobaan
+direct-session kedua (truncasi 300 char, batch 4, server -ub 2048) juga
+tidak praktis: checkpoint pertamanya (50 soal) baru tercapai setelah
+±35 menit — ±42 dtk/item, sekitar 19× lebih lambat dari jalur
+additive-BGE — throughput HTTP per-request membuat direct session
+embedding tidak praktis pada skala benchmark ini dengan stack yang
+tersedia, dan run-nya dihentikan di sana. Diagnosis lanjutan: teks sesi
+direct dibangun dari entry window yang menduplikasi tiap turn sampai 5×,
+sehingga chunk yang di-embed sebagian besar duplikat dan turn tengah
+terbobot berlebih dalam mean-pooling. `embed_sessions_mode` kini
+meng-dedup baris transkrip per sesi (urutan pertama dipertahankan):
+smoke-test CPU ORT BGE-small 20 item yang sebelumnya 3.608 dtk menjadi
+tidak lagi relevan, dan jalur HTTP GPU terukur 10,9 dtk/item pada smoke
+2 item (0 fallback). Run LME-S penuh direct-dedup (fusion session-mean)
+dihentikan pada checkpoint 150 soal: strict@5 0,720 / strict@10 0,827 —
+secara matematis strict@10 maksimal 0,948 dari titik itu (di bawah Uteke
+0,952), dan strict@5 mustahil mencapai 0,906 tanpa 345/350 soal tersisa
+sempurna. Snapshot parsialnya disimpan sebagai receipt
+(`bench-results/longmemeval-s-bge-direct-dedup-partial150.json`).
+Direct-session embedding dengan demikian tertutup untuk ketiga kalinya:
+duplikasi window bukan penyebab kegagalannya — representasi sesi dari
+mean-pooling vektor entry yang sudah terpersist tetap yang terbaik
+terukur.
 
 BGE neural hanya menambah +0,2–0,4 poin di atas hashing pada benchmark ini —
 BM25 atas frasa bukti yang mirip dengan pertanyaan sudah membawa hampir
@@ -951,13 +1317,34 @@ tests/fixtures/   Dataset LoCoMo mini untuk test offline
 - Server MCP mendukung stdio dan streamable HTTP (satu POST per request,
   bearer token opsional); SSE push untuk GET /mcp mencakup store-changed dan
   `resources/subscribe` per-entry (`memory://<tenant>/<entry-id>` via query
-  `?subscribe=`). Yang belum: persistensi subscription lintas restart server.
+  `?subscribe=`), dengan persistensi lintas restart via `subscriptions.json`
+  (`?client=` untuk restore).
 - Auto multi-hop di MCP `remember_recall` hanya pendeteksi "compound" lewat
   kata sambung; kalimat majemuk tanpa kata sambung tidak terpecah — gunakan
   `remember_recall_multi_hop` secara eksplisit bila perlu.
 - Isolasi tenant berbasis file: `tokens.json` menyediakan auth per-tenant +
-  kuota tulis untuk MCP HTTP; kuota tidak berlaku di stdio dan belum ada
-  rotasi/audit log token.
+  kuota tulis di kedua transport — MCP HTTP memakai bearer token, stdio
+  memakai env `REMEMBER_TOKEN`; kelola token dengan `remember auth`
+  (list/grant/revoke/rotate; rotate menghasilkan token 64-hex baru dan token
+  lama berhenti bekerja seketika), dan setiap perubahan tercatat di
+  `audit/auth.jsonl` dengan seq berlanjut.
+- `remember doctor` memeriksa kesehatan deployment secara offline (baca-saja):
+  integritas store (duplikat id, `superseded_by` menggantung, TTL belum
+  dipangkas, smoke recall, timestamp masa depan, konten kosong, model
+  embedding campuran, sisa `.json.tmp` dari save yang crash), file tenant
+  yang gagal dimuat, kontinuitas seq audit (gap = warning) + baris audit
+  yang gagal di-parse, parse tokens.json/subscriptions.json/schedule.json,
+  dan sanity env: override retrieval yang tidak valid
+  (`REMEMBER_FUSION=bogus`, `REMEMBER_COS_WEIGHT=abc`, dst. — runtime
+  diam-diam memakai default) dilaporkan `fail`, path `.db` tanpa
+  `--features sqlite` dilaporkan `fail`, dan ruang disk bebas pada volume
+  store: <100 MiB `fail` (disk penuh pernah membunuh proses secara senyap
+  di mesin ini), <1 GiB `warning`. Exit 1 bila ada temuan `fail`; output
+  `[ok]/[warning]/[fail]` per pemeriksaan, atau `--json` untuk konsumsi
+  CI/dashboard. Tool MCP `remember_doctor` mengekspos hasil yang sama ke
+  agent di lapangan (tanpa akses shell) dengan field `healthy` + findings.
+  Ini alat diagnostik, bukan perbaikan otomatis — tidak ada file yang
+  diubah.
 - Konsolidasi tanpa `--llm` menempelkan kalimat (extractive), bukan
   parafrase; kualitas fakta bergantung pada model bila dipakai dengan LLM.
   Threshold klastering (default 0,62) harus diturunkan (mis. 0,05–0,15)
@@ -967,8 +1354,10 @@ tests/fixtures/   Dataset LoCoMo mini untuk test offline
 - Refleksi terjadwal tersedia dua cara: CLI/cron (`remember reflect`) atau
   in-process (`serve [--http] --reflect-every-secs N` — stdio memakai thread
   OS di background, HTTP task tokio), dengan jadwal per-tenant via
-  `schedule.json`. Yang belum: penjadwalan in-process saat file `schedule.json`
-  berubah (sekarang dibaca ulang tiap pass, cukup untuk kasus umum).
+  `schedule.json`. File dibaca ulang otomatis saat berubah (fingerprint
+  mtime+size), termasuk saat server berjalan — sudah diverifikasi dengan
+  smoke: edit threshold 0,62 → 0,3 di tengah jalan mengubah perilaku
+  konsolidasi pada pass berikutnya.
 ## Versi
 
 `remember` 0.1.0 — Rust ≥ 1.88, Rune 0.14.2. Lisensi MIT (`LICENSE`).

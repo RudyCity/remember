@@ -5,12 +5,12 @@ use crate::memory::{
     Embedder, IngestConfig, MemoryStore, Result, RetrievalConfig, ScoredEntry, Turn,
 };
 use dataset::{BenchItem, BenchQuestion, DatasetFormat};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct CategoryStats {
     pub questions: usize,
     pub retrieval_scored: usize,
@@ -33,7 +33,7 @@ pub struct CategoryStats {
     pub sess_cov10_sum: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchReport {
     pub format: String,
     pub reader: String,
@@ -149,6 +149,15 @@ pub struct BenchOptions {
     /// Write an intermediate report here every 50 questions, so a failed
     /// or interrupted long run still leaves usable numbers behind.
     pub checkpoint: Option<std::path::PathBuf>,
+    /// Use multi-hop decomposition for every question instead of the plain
+    /// fused recall. Measured on LoCoMo multi-hop (the category that
+    /// stagnates at 0.635 while its evidence is retrievable) — the ablation
+    /// flag behind `--multi-hop`.
+    pub multi_hop: bool,
+    /// Reader mode for the LLM reader (`--features llm`): short (1-call),
+    /// timeline (1-call chronological), or multi (two-pass plan-then-answer
+    /// over the multi-hop recall groups). Extractive reader ignores it.
+    pub reader_mode: String,
 }
 
 impl Default for BenchOptions {
@@ -164,6 +173,8 @@ impl Default for BenchOptions {
             skip_items: 0,
             checkpoint: None,
             predictions_out: None,
+            multi_hop: false,
+            reader_mode: "short".to_string(),
         }
     }
 }
@@ -172,7 +183,7 @@ impl Default for BenchOptions {
 /// numbers are always attributable to an exact configuration.
 pub fn describe(options: &BenchOptions) -> String {
     format!(
-        "fusion={:?} cos={} tag={} k1={} b={} rerank={} qstop={} sessdiv={} sessmeanlist={} sessbm25={} sesstopk={} sessboost={} window={} dates={} sentences={} extract={} parallel={}",
+        "fusion={:?} cos={} tag={} k1={} b={} rerank={} qstop={} sessdiv={} sessmeanlist={} sessmeanw={} sessbm25={} sesstopk={} sessboost={} window={} dates={} sentences={} extract={} parallel={} tbias={} multihop={} reader={}",
         options.retrieval.fusion,
         options.retrieval.cos_weight,
         options.retrieval.tag_weight,
@@ -182,6 +193,7 @@ pub fn describe(options: &BenchOptions) -> String {
         options.retrieval.drop_question_words,
         options.retrieval.session_diverse,
         options.retrieval.session_mean_list,
+        options.retrieval.session_mean_weight,
         options.retrieval.session_bm25_text,
         options.retrieval.session_topk_agg,
         options.retrieval.session_boost,
@@ -190,6 +202,9 @@ pub fn describe(options: &BenchOptions) -> String {
         options.ingest.split_sentences,
         options.ingest.extract_facts,
         options.parallel,
+        options.retrieval.temporal_bias,
+        options.multi_hop,
+        options.reader_mode,
     )
 }
 
@@ -295,6 +310,69 @@ fn fetch_answers(
     }
     // Report latency as effective ms per question (batch wall / count),
     // accumulated once here: latency_sum / questions gives the same mean.
+    *latency_sum += started.elapsed().as_secs_f64() * 1000.0;
+    if let Some(e) = first_err {
+        return Err(e.into());
+    }
+    Ok(out.into_iter().map(|o| o.unwrap_or_default()).collect())
+}
+
+/// `--reader-mode multi` path: drive the two-pass plan-then-answer reader
+/// over the per-question hop groups. Requires an `LlmReader` underneath;
+/// other readers fall back to the single-shot surface (and the bench
+/// reports the mismatch via its config line).
+#[cfg(feature = "llm")]
+fn fetch_multi_hop_answers(
+    reader: &dyn reader::Reader,
+    questions: &[&BenchQuestion],
+    all_hop_groups: &[Vec<(String, Vec<ScoredEntry>)>],
+    parallel: usize,
+    latency_sum: &mut f64,
+) -> Result<Vec<String>> {
+    let llm = reader
+        .as_any()
+        .downcast_ref::<reader::LlmReader>()
+        .ok_or("reader-mode multi needs --reader llm (an LlmReader)")?;
+    if parallel <= 1 {
+        let mut out = Vec::with_capacity(questions.len());
+        for (question, hops) in questions.iter().zip(all_hop_groups.iter()) {
+            let started = Instant::now();
+            out.push(llm.answer_multi_hop(&question.question, hops)?);
+            *latency_sum += started.elapsed().as_secs_f64() * 1000.0;
+        }
+        return Ok(out);
+    }
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, std::result::Result<String, String>)>();
+    let chunk_size = (questions.len() + parallel - 1) / parallel.max(1);
+    std::thread::scope(|scope| {
+        for (chunk_idx, chunk) in questions.chunks(chunk_size.max(1)).enumerate() {
+            let tx = tx.clone();
+            let groups_slice = &all_hop_groups[chunk_idx * chunk_size..];
+            scope.spawn(move || {
+                for (offset, (question, hops)) in chunk.iter().zip(groups_slice.iter()).enumerate()
+                {
+                    let mapped = llm
+                        .answer_multi_hop(&question.question, hops)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send((chunk_idx * chunk_size + offset, mapped));
+                }
+            });
+        }
+        drop(tx);
+    });
+    let mut out: Vec<Option<String>> = vec![None; questions.len()];
+    let mut first_err: Option<String> = None;
+    for (idx, result) in rx {
+        match result {
+            Ok(text) => out[idx] = Some(text),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
     *latency_sum += started.elapsed().as_secs_f64() * 1000.0;
     if let Some(e) = first_err {
         return Err(e.into());
@@ -598,24 +676,113 @@ pub fn run_bench(
             .take(options.limit_questions.unwrap_or(usize::MAX))
             .collect();
 
-        // Phase 1 (sequential, mutates store): recall for every question.
+        // Phase 1 (sequential, mutates store): recall for every question,
+        // keeping per-question hop groups so the two-pass reader can walk
+        // them when `--reader-mode multi` is active.
         let mut all_hits: Vec<Vec<ScoredEntry>> = Vec::with_capacity(questions.len());
+        let mut all_hop_groups: Vec<Vec<(String, Vec<ScoredEntry>)>> =
+            Vec::with_capacity(questions.len());
         for question in &questions {
-            all_hits.push(store.recall_with(
-                &question.question,
-                None,
-                options.topk,
-                &options.retrieval,
-            ));
+            let (hits, hops) = if options.multi_hop {
+                let hops = crate::memory::decompose_query(&question.question)
+                    .into_iter()
+                    .map(|sub| {
+                        let hits = store.recall_with(
+                            &sub,
+                            None,
+                            (options.topk * 3).max(12),
+                            &options.retrieval,
+                        );
+                        (sub, hits)
+                    })
+                    .collect::<Vec<_>>();
+                // Merge the hop groups into one ranked list, same merge as
+                // recall_multi_hop, so the plain path stays comparable.
+                let mut merged: std::collections::HashMap<String, (ScoredEntry, usize)> =
+                    std::collections::HashMap::new();
+                for (_, group) in &hops {
+                    for hit in group {
+                        merged
+                            .entry(hit.entry.id.clone())
+                            .and_modify(|(existing, count)| {
+                                if hit.score > existing.score {
+                                    existing.score = hit.score;
+                                }
+                                *count += 1;
+                            })
+                            .or_insert((hit.clone(), 1));
+                    }
+                }
+                let mut ranked: Vec<ScoredEntry> = merged
+                    .into_values()
+                    .map(|(mut hit, count)| {
+                        if count > 1 {
+                            hit.score += 1.0 * (count - 1) as f64;
+                        }
+                        hit
+                    })
+                    .collect();
+                ranked.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(b.entry.updated_at.cmp(&a.entry.updated_at))
+                });
+                ranked.truncate(options.topk.max(1));
+                (ranked, hops)
+            } else {
+                let hits =
+                    store.recall_with(&question.question, None, options.topk, &options.retrieval);
+                // Single group: the whole question against its hits.
+                (hits.clone(), vec![(question.question.clone(), hits)])
+            };
+            all_hits.push(hits);
+            all_hop_groups.push(hops);
         }
-        // Phase 2 (optionally parallel): reader answers.
-        let answers = fetch_answers(
-            reader,
-            &questions,
-            &all_hits,
-            options.parallel.max(1),
-            &mut latency_sum,
-        )?;
+        // Phase 2 (optionally parallel): reader answers. `--reader-mode
+        // multi` drives the two-pass plan-then-answer reader over the hop
+        // groups; every other mode uses the single-shot Reader surface.
+        #[cfg(feature = "llm")]
+        let multi_hops = &all_hop_groups;
+        #[cfg(feature = "llm")]
+        let answers = if options.reader_mode == "multi" {
+            fetch_multi_hop_answers(
+                reader,
+                &questions,
+                multi_hops,
+                options.parallel.max(1),
+                &mut latency_sum,
+            )?
+        } else {
+            fetch_answers(
+                reader,
+                &questions,
+                &all_hits,
+                options.parallel.max(1),
+                &mut latency_sum,
+            )?
+        };
+        #[cfg(not(feature = "llm"))]
+        let answers = if options.reader_mode == "multi" {
+            eprintln!(
+                "reader-mode multi needs --features llm; falling back to single-shot answers"
+            );
+            fetch_answers(
+                reader,
+                &questions,
+                &all_hits,
+                options.parallel.max(1),
+                &mut latency_sum,
+            )?
+        } else {
+            fetch_answers(
+                reader,
+                &questions,
+                &all_hits,
+                options.parallel.max(1),
+                &mut latency_sum,
+            )?
+        };
 
         // Phase 3: scoring, in original question order.
         for (idx, question) in questions.iter().enumerate() {

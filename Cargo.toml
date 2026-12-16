@@ -8,7 +8,7 @@ license = "MIT"
 
 [features]
 default = []
-mcp-http = ["dep:tokio", "dep:axum", "dep:tokio-stream", "dep:async-stream"]
+mcp-http = ["dep:tokio", "dep:axum", "dep:tokio-stream", "dep:async-stream", "dep:tower"]
 llm = ["dep:ureq"]
 embeddings = ["dep:fastembed", "dep:ort", "dep:ureq"]
 sqlite = ["dep:rusqlite"]
@@ -30,6 +30,8 @@ fs4 = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "signal", "time", "sync"], optional = true }
 axum = { version = "0.8", features = ["json"], optional = true }
 tokio-stream = { version = "0.1", optional = true }
+# Test-only oneshot service calls against the HTTP router (ServiceExt).
+tower = { version = "0.5", default-features = false, optional = true }
 async-stream = { version = "0.3", optional = true }
 
 [profile.release]

@@ -17,7 +17,7 @@ Commands:
   recall   <query...> [--kind K] [--limit N] [--multi-hop]
              --multi-hop splits compound questions into sub-queries and
              merges the ranked evidence, e.g. 'X moved and who helped Y?'
-  list     [--kind K] [--limit N]
+  list     [--kind K] [--limit N] [--agent ID]
   get      <id>
   forget   <id>
   supersede <old-id> <new-id>   Mark old entry invalid from new entry's time
@@ -50,13 +50,25 @@ Commands:
              in the tenants root
   tenants  list | delete <id>
              Manage tenants (one store file each under --tenants-root)
+  doctor   [--json] [--tenants-root DIR]
+             Offline self-checks: store integrity, supersession chains,
+             tenant files, audit seq continuity, tokens/subscriptions/
+             schedule files. Exit 1 when anything fails; --json emits the
+             findings as a JSON object for CI
+  auth     list | grant <token> <tenant[,tenant...]> | revoke <token>
+         | rotate <old-token> [new-token]
+             Manage tokens.json: per-tenant access grants + write quotas.
+             Tokens gate MCP HTTP (bearer) and stdio (env REMEMBER_TOKEN)
   judge    --predictions PATH [--reader llm] [--parallel N] [--out PATH]
              Score saved bench predictions with an LLM judge (YES/NO per question)
   bench    --dataset PATH [--format locomo|longmemeval] [--reader extractive|llm]
              [--topk N] [--limit-items N] [--limit-questions N] [--out PATH]
              [--window N] [--dates] [--sentences] [--rerank N] [--qstop]
              [--fusion additive|rrf] [--cos-weight F] [--tag-weight F] [--parallel N]
+              [--temporal-bias F] [--multi-hop] [--reader-mode short|timeline|temporal|multi]
   run      <script.rn>        Run a Rune script with `pub fn main()`; predefines:
+  compare  <report1.json> <report2.json> [...] [--key config|name]
+             Side-by-side table of saved bench reports (retrieval/QA metrics)
                                   mem_remember(content, kind, tags, importance) -> id
                                   mem_remember_ttl(content, kind, tags, importance, ttl) -> id
                                   mem_ingest(speaker, content, occurred_at, tags) -> id
@@ -173,6 +185,7 @@ fn split_flags(args: &[String]) -> Result<SplitArgs> {
         "no-dedup",
         "multi-hop",
         "multi_hop",
+        "json",
         "session-scoped",
         "llm",
         "dry-run",
@@ -275,13 +288,35 @@ fn build_embedder(name: &str) -> Result<Arc<dyn remember::memory::Embedder>> {
     }
 }
 
-fn build_reader(name: &str) -> Result<Box<dyn bench::reader::Reader>> {
+fn build_reader(name: &str, mode: Option<&str>) -> Result<Box<dyn bench::reader::Reader>> {
+    if let Some(m) = mode {
+        if !matches!(
+            m,
+            "short" | "evidence" | "steps" | "timeline" | "temporal" | "multi"
+        ) {
+            return Err(
+                format!("unknown --reader-mode '{m}' (short|timeline|temporal|multi)").into(),
+            );
+        }
+    }
     match name {
-        "extractive" => Ok(Box::new(bench::reader::ExtractiveReader)),
+        "extractive" => {
+            if mode.is_some_and(|m| m != "short" && m != "multi") {
+                return Err("--reader-mode only applies to --reader llm".into());
+            }
+            Ok(Box::new(bench::reader::ExtractiveReader))
+        }
         "llm" => {
             #[cfg(feature = "llm")]
             {
-                Ok(Box::new(bench::reader::LlmReader::from_env()?))
+                let mut reader = bench::reader::LlmReader::from_env()?;
+                if let Some(style) = mode
+                    .filter(|m| *m != "multi")
+                    .and_then(bench::reader::PromptStyle::parse)
+                {
+                    reader.set_style(style);
+                }
+                Ok(Box::new(reader))
             }
             #[cfg(not(feature = "llm"))]
             {
@@ -290,6 +325,17 @@ fn build_reader(name: &str) -> Result<Box<dyn bench::reader::Reader>> {
         }
         other => Err(format!("unknown --reader '{other}' (extractive|llm)").into()),
     }
+}
+
+fn fmt_or_dash(value: Option<f64>) -> String {
+    match value {
+        Some(v) => format!("{:.3}", v),
+        None => "—".to_string(),
+    }
+}
+
+fn fmt_fixed(value: f64) -> String {
+    format!("{:.3}", value)
 }
 
 fn default_tenants_root(db: &std::path::Path) -> PathBuf {
@@ -430,6 +476,160 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
+        "auth" => {
+            // Token management for tokens.json: list / grant / revoke /
+            // rotate. Rotation replaces the token key (same grants) and
+            // prints the new value — the old one stops working immediately.
+            let (positional, _flags) = split_flags(cmd_args)?;
+            let root = args
+                .tenants_root
+                .clone()
+                .unwrap_or_else(|| default_tenants_root(&args.db));
+            let action = positional.first().map(String::as_str).unwrap_or("list");
+            let mut file = remember::auth::TokenFile::load(&root)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            match action {
+                "list" => {
+                    let grants = file.tokens_view();
+                    if grants.is_empty() {
+                        println!("no tokens in {}", root.join("tokens.json").display());
+                    }
+                    for (token, grant) in grants {
+                        let tenants: Vec<String> = grant.tenants.iter().cloned().collect();
+                        let quota = grant
+                            .max_entries
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "unlimited".to_string());
+                        println!(
+                            "{token}  tenants=[{}]  max_entries={quota}",
+                            tenants.join(",")
+                        );
+                    }
+                }
+                "grant" => {
+                    let token = positional
+                        .get(1)
+                        .ok_or("auth grant needs <token> <tenant[,tenant...]>")?;
+                    let tenants: Vec<String> = positional
+                        .get(2)
+                        .ok_or("auth grant needs <token> <tenant[,tenant...]>")?
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    for tenant in &tenants {
+                        remember::tenant::validate_tenant_id(tenant)?;
+                    }
+                    file.grant(token, tenants.iter().cloned());
+                    file.save(&root)?;
+                    let seq = remember::auth::audit_token_event(
+                        &root,
+                        "grant",
+                        token,
+                        None,
+                        &tenants,
+                        Some("cli"),
+                    );
+                    match seq {
+                        Ok(n) => println!("granted {token} -> {} (audit #{n})", tenants.join(",")),
+                        Err(e) => {
+                            println!(
+                                "granted {token} -> {} (audit failed: {e})",
+                                tenants.join(",")
+                            )
+                        }
+                    }
+                }
+                "revoke" => {
+                    let token = positional.get(1).ok_or("auth revoke needs <token>")?;
+                    if file.revoke(token) {
+                        file.save(&root)?;
+                        let seq = remember::auth::audit_token_event(
+                            &root,
+                            "revoke",
+                            token,
+                            None,
+                            &[],
+                            Some("cli"),
+                        );
+                        match seq {
+                            Ok(n) => println!("revoked {token} (audit #{n})"),
+                            Err(e) => println!("revoked {token} (audit failed: {e})"),
+                        }
+                    } else {
+                        println!("no token '{token}' to revoke");
+                    }
+                }
+                "rotate" => {
+                    let old = positional
+                        .get(1)
+                        .ok_or("auth rotate needs <old-token> [new-token]")?;
+                    let new = positional
+                        .get(2)
+                        .cloned()
+                        .unwrap_or_else(remember::auth::generate_token);
+                    let rotated = file.rotate(old, &new);
+                    if rotated {
+                        file.save(&root)?;
+                        let tenants: Vec<String> = file
+                            .grant_for(&new)
+                            .map(|g| g.tenants.iter().cloned().collect())
+                            .unwrap_or_default();
+                        let seq = remember::auth::audit_token_event(
+                            &root,
+                            "rotate",
+                            old,
+                            Some(&new),
+                            &tenants,
+                            Some("cli"),
+                        );
+                        match seq {
+                            Ok(n) => println!("rotated {old} -> {new} (audit #{n})"),
+                            Err(e) => println!("rotated {old} -> {new} (audit failed: {e})"),
+                        }
+                    } else {
+                        return Err(format!("no token '{old}' to rotate").into());
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown auth subcommand '{other}' (list|grant|revoke|rotate)"
+                    )
+                    .into());
+                }
+            }
+            return Ok(());
+        }
+        "doctor" => {
+            // Offline self-diagnostics: store integrity, tenant files, audit
+            // continuity, sidecar files. Read-only; exit 1 on any failure.
+            let (_positional, flags) = split_flags(cmd_args)?;
+            let tenants_root = args
+                .tenants_root
+                .clone()
+                .unwrap_or_else(|| default_tenants_root(&args.db));
+            let store_path = match &args.tenant {
+                Some(id) => remember::tenant::tenant_path(&tenants_root, id)?,
+                None => args.db.clone(),
+            };
+            let report = remember::doctor::run_doctor(&remember::doctor::DoctorOptions {
+                store_path,
+                tenants_root: Some(tenants_root),
+                agent_id: args.agent.clone(),
+            });
+            if flags.iter().any(|(n, _)| n == "json") {
+                println!("{}", report.to_json()?);
+            } else {
+                print!("{}", report.summary());
+            }
+            if report.has_failures() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -518,7 +718,12 @@ fn run() -> Result<()> {
             let (_positional, flags) = split_flags(cmd_args)?;
             let kind = parse_kind(&flags)?;
             let limit = parse_limit(&flags, 20)?;
-            let entries = store.list(kind, limit);
+            let agent = flag(&flags, "agent").unwrap_or("");
+            let entries = if agent.is_empty() {
+                store.list(kind, limit)
+            } else {
+                store.list_agent(kind, limit, agent)
+            };
             if entries.is_empty() {
                 println!("memory is empty");
             }
@@ -529,11 +734,7 @@ fn run() -> Result<()> {
         "get" => {
             let (positional, _flags) = split_flags(cmd_args)?;
             let id = positional.first().ok_or("get needs an id (see `list`)")?;
-            match store
-                .list(None, usize::MAX)
-                .into_iter()
-                .find(|e| e.id == *id)
-            {
+            match store.get(id) {
                 Some(e) => {
                     let extra = match (&e.speaker, e.occurred_at) {
                         (Some(speaker), Some(when)) => format!(
@@ -809,7 +1010,7 @@ fn run() -> Result<()> {
                     .map_err(|e| format!("{pred_path}:{}: {e}", lineno + 1))?;
                 records.push(record);
             }
-            let reader = build_reader(flag(&flags, "reader").unwrap_or("llm"))?;
+            let reader = build_reader(flag(&flags, "reader").unwrap_or("llm"), None)?;
             let parallel = flag(&flags, "parallel")
                 .map(|v| v.parse::<usize>())
                 .transpose()
@@ -890,6 +1091,11 @@ fn run() -> Result<()> {
                     if flags.iter().any(|(n, _)| n == "sess-mean-list") {
                         cfg.session_mean_list = true;
                     }
+                    if let Some(value) = flag(&flags, "sess-mean-weight") {
+                        cfg.session_mean_weight = value
+                            .parse()
+                            .map_err(|_| format!("invalid --sess-mean-weight '{value}'"))?;
+                    }
                     if flags.iter().any(|(n, _)| n == "sess-bm25-text") {
                         cfg.session_bm25_text = true;
                     }
@@ -905,10 +1111,34 @@ fn run() -> Result<()> {
                             .filter(|v| *v >= 1)
                             .ok_or_else(|| format!("invalid --sess-topk '{value}'"))?;
                     }
+                    if let Some(value) = flag(&flags, "temporal-bias") {
+                        cfg.temporal_bias = value
+                            .parse()
+                            .map_err(|_| format!("invalid --temporal-bias '{value}'"))?;
+                    }
                     cfg
                 },
+                multi_hop: flags.iter().any(|(n, _)| n == "multi-hop"),
+                reader_mode: flag(&flags, "reader-mode").unwrap_or("short").to_string(),
             };
-            let reader = build_reader(flag(&flags, "reader").unwrap_or("extractive"))?;
+            let reader = build_reader(
+                flag(&flags, "reader").unwrap_or("extractive"),
+                flag(&flags, "reader-mode"),
+            )?;
+            // Keep the report's `reader=` config field truthful: the prompt
+            // style actually used may come from REMEMBER_READER_PROMPT rather
+            // than the flag, and receipts are only attributable if the config
+            // line names the prompt that ran.
+            #[cfg(feature = "llm")]
+            let options = {
+                let mut options = options;
+                if options.reader_mode != "multi" {
+                    if let Some(llm) = reader.as_any().downcast_ref::<bench::reader::LlmReader>() {
+                        options.reader_mode = llm.style_name().to_string();
+                    }
+                }
+                options
+            };
             let raw = fs::read_to_string(dataset_path)?;
             let items = bench::dataset::load_dataset(&raw, &format)?;
             let report = bench::run_bench(&items, reader.as_ref(), &options, &format)?;
@@ -916,6 +1146,61 @@ fn run() -> Result<()> {
             if let Some(out) = flag(&flags, "out") {
                 fs::write(out, report.to_json()?)?;
             }
+        }
+        "compare" => {
+            // remember compare <report1.json> <report2.json> [...] — a table
+            // of the retrieval/QA metrics across saved bench reports, so an
+            // ablation sweep (tbias 0/1/2/..., reader modes, fusion) can be
+            // compared without opening each JSON by hand.
+            let (positional, flags) = split_flags(cmd_args)?;
+            if positional.len() < 2 {
+                return Err("compare needs at least two bench report JSON files".into());
+            }
+            let key_field = flag(&flags, "key").unwrap_or("config");
+            let mut rows: Vec<(String, bench::BenchReport)> = Vec::new();
+            for path in &positional {
+                let raw = fs::read_to_string(path)?;
+                let report: bench::BenchReport =
+                    serde_json::from_str(&raw).map_err(|e| format!("{path}: {e}"))?;
+                let label = match key_field {
+                    "config" => report.config.clone(),
+                    "name" => std::path::Path::new(path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.clone()),
+                    other => {
+                        return Err(format!("unknown --key '{other}' (config|name)").into());
+                    }
+                };
+                rows.push((label, report));
+            }
+            let width = rows.iter().map(|(l, _)| l.len()).max().unwrap_or(7).max(7);
+            println!(
+                "{:<width$} {:>9} {:>9} {:>9} {:>9} {:>9}",
+                "variant",
+                "R@k",
+                "gold@k",
+                "cov@k",
+                "F1",
+                "contain",
+                width = width
+            );
+            for (label, report) in &rows {
+                println!(
+                    "{:<width$} {:>9} {:>9} {:>9} {:>9} {:>9}",
+                    label,
+                    fmt_or_dash(report.retrieval_recall_at_k),
+                    fmt_or_dash(report.retrieval_strict_recall_at_k),
+                    fmt_or_dash(report.evidence_coverage_at_k),
+                    fmt_fixed(report.qa_f1),
+                    fmt_fixed(report.qa_containment),
+                    width = width
+                );
+            }
+            println!(
+                "(R@k = retrieval Recall@k; gold@k = all-gold; cov@k = evidence coverage; n={})",
+                rows[0].1.questions
+            );
         }
         "run" => {
             let (positional, _flags) = split_flags(cmd_args)?;

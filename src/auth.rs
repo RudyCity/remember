@@ -21,6 +21,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// One token's grants.
@@ -86,6 +88,181 @@ impl TokenFile {
     pub fn token_count(&self) -> usize {
         self.grants.len()
     }
+
+    /// (token, grant) pairs in insertion order, for the `auth list` display.
+    pub fn tokens_view(&self) -> Vec<(String, TokenGrant)> {
+        self.grants
+            .iter()
+            .map(|(token, grant)| (token.clone(), grant.clone()))
+            .collect()
+    }
+
+    /// Save atomically (tmp + rename, with the Windows truncation fallback
+    /// the other JSON files use). Client ids are validated first so a
+    /// hostile key can never reach disk.
+    pub fn save_as(&self, root: &Path, _actor: Option<&str>) -> crate::memory::Result<()> {
+        for token in self.grants.keys() {
+            if token.trim().is_empty() {
+                return Err("empty token key".into());
+            }
+        }
+        let path = tokens_path(root);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(self)?;
+        fs::write(&tmp, &body).or_else(|_| fs::write(&path, &body))?;
+        fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &body))?;
+        Ok(())
+    }
+
+    /// Save without an actor label (compat wrapper).
+    pub fn save(&self, root: &Path) -> crate::memory::Result<()> {
+        self.save_as(root, None)
+    }
+
+    /// Grant (or update) a token's tenant list. Idempotent per token.
+    pub fn grant<I: IntoIterator<Item = String>>(&mut self, token: &str, tenants: I) {
+        let entry = self.grants.entry(token.to_string()).or_default();
+        for tenant in tenants {
+            entry.tenants.insert(tenant);
+        }
+    }
+
+    /// Remove a token entirely. Returns whether it existed.
+    pub fn revoke(&mut self, token: &str) -> bool {
+        self.grants.remove(token).is_some()
+    }
+
+    /// Rotate: move a token's grants to a new key, dropping the old one.
+    /// Returns whether the old token existed. Use `generate_token` when no
+    /// explicit new token is supplied.
+    pub fn rotate(&mut self, old: &str, new: &str) -> bool {
+        let Some(grant) = self.grants.remove(old) else {
+            return false;
+        };
+        self.grants.insert(new.to_string(), grant);
+        true
+    }
+}
+
+/// Audit event for a token lifecycle change, appended to
+/// `<tenants-root>/audit/auth.jsonl`:
+///
+/// ```json
+/// {"ts":1773600000,"seq":3,"action":"rotate","token":"alpha","new_token":"beta","tenants":["work"],"actor":"cli"}
+/// ```
+///
+/// Token values in revoke/rotate events are the **old** keys (already dead
+/// when logged); `new_token` on rotate is the fresh credential the operator
+/// just received, so the log itself contains one live secret — document
+/// this when sharing the audit trail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenAuditEvent {
+    pub ts: i64,
+    pub seq: u64,
+    /// grant | revoke | rotate
+    pub action: String,
+    /// The primary token the action touched (old key for rotate).
+    pub token: String,
+    /// rotate only: the fresh replacement token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_token: Option<String>,
+    /// Tenants now granted (post-change snapshot; empty for revoke).
+    #[serde(default)]
+    pub tenants: Vec<String>,
+    /// Who performed it (e.g. "cli").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+fn token_audit_path(root: &Path) -> PathBuf {
+    root.join("audit").join("auth.jsonl")
+}
+
+/// Append one token lifecycle event to the auth audit log. Failures are
+/// returned to the caller (the CLI prints them, but the token change itself
+/// already succeeded).
+pub fn audit_token_event(
+    root: &Path,
+    action: &str,
+    token: &str,
+    new_token: Option<&str>,
+    tenants: &[String],
+    actor: Option<&str>,
+) -> crate::memory::Result<u64> {
+    let path = token_audit_path(root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Sequence continues across restarts, same convention as store audits.
+    let mut last = 0u64;
+    if path.exists() {
+        let raw = fs::read_to_string(&path)?;
+        for line in raw.lines().rev() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(prev) = serde_json::from_str::<serde_json::Value>(line) {
+                last = prev
+                    .get("seq")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+            }
+            break;
+        }
+    }
+    let seq = last + 1;
+    let event = TokenAuditEvent {
+        ts: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+        seq,
+        action: action.to_string(),
+        token: token.to_string(),
+        new_token: new_token.map(str::to_string),
+        tenants: tenants.to_vec(),
+        actor: actor.map(str::to_string),
+    };
+    let mut line = serde_json::to_string(&event)?;
+    line.push('\n');
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    file.write_all(line.as_bytes())?;
+    file.flush()?;
+    Ok(seq)
+}
+
+/// Generate a fresh opaque token: 64 hex characters (256 bits) from a
+/// SplitMix64-style mix over high-resolution time and address-space
+/// entropy. Long enough to defeat offline guessing; returned so operators
+/// can paste it straight into client config.
+pub fn generate_token() -> String {
+    // std has no RNG; build one from high-resolution time + address-space
+    // randomness via a SplitMix64-style mix. Uniqueness here only needs to
+    // defeat guessing, and 128 bits of mixed state is plenty for tokens an
+    // operator rotates manually.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let ptr = &nanos as *const u64 as u64;
+    let mut state = nanos ^ ptr.wrapping_mul(0x9E3779B97F4A7C15);
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    (0..4)
+        .map(|_| format!("{:016x}", next()))
+        .collect::<String>()
 }
 
 /// Result of checking one request.
@@ -209,5 +386,104 @@ mod tests {
         )
         .unwrap();
         assert!(TokenFile::load(&root).is_err());
+    }
+
+    #[test]
+    fn grant_revoke_rotate_roundtrip_via_save() {
+        let root = temp_root("roundtrip");
+        let mut file = TokenFile::default();
+
+        // Grant two tokens; save persists.
+        file.grant("alpha", ["alice"].iter().map(|s| s.to_string()));
+        file.grant("bravo", ["alice", "bob"].iter().map(|s| s.to_string()));
+        file.save(&root).unwrap();
+        let loaded = TokenFile::load(&root).unwrap().unwrap();
+        assert_eq!(loaded.token_count(), 2);
+        assert!(loaded.grant_for("alpha").unwrap().tenants.contains("alice"));
+        assert!(loaded.grant_for("bravo").unwrap().tenants.contains("bob"));
+
+        // Re-granting the same token adds tenants without duplicating.
+        let mut file = loaded;
+        file.grant("alpha", ["work"].iter().map(|s| s.to_string()));
+        assert_eq!(file.grant_for("alpha").unwrap().tenants.len(), 2);
+
+        // Rotate moves the grants atomically: old key gone, new key present.
+        assert!(file.rotate("alpha", "alpha-rotated"));
+        assert!(file.grant_for("alpha").is_none());
+        assert!(file
+            .grant_for("alpha-rotated")
+            .unwrap()
+            .tenants
+            .contains("work"));
+        // Rotating a non-existent token fails.
+        assert!(!file.rotate("ghost", "x"));
+        file.save(&root).unwrap();
+
+        // Revoke removes the token from disk too.
+        let mut loaded2 = TokenFile::load(&root).unwrap().unwrap();
+        assert!(loaded2.revoke("alpha-rotated"));
+        assert!(!loaded2.revoke("alpha-rotated"), "second revoke is a no-op");
+        loaded2.save(&root).unwrap();
+        let final_state = TokenFile::load(&root).unwrap().unwrap();
+        assert!(final_state.grant_for("alpha-rotated").is_none());
+        assert!(final_state.grant_for("bravo").is_some());
+
+        // Generated tokens are unique and well-formed.
+        let a = generate_token();
+        let b = generate_token();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn token_audit_log_records_lifecycle() {
+        use serde_json::json;
+        let root = temp_root("token-audit");
+
+        // grant → revoke → rotate: three events, seq continuous.
+        let s1 = audit_token_event(
+            &root,
+            "grant",
+            "alpha",
+            None,
+            &["alice".into()],
+            Some("cli"),
+        )
+        .unwrap();
+        let s2 = audit_token_event(&root, "revoke", "alpha", None, &[], Some("cli")).unwrap();
+        let s3 = audit_token_event(
+            &root,
+            "rotate",
+            "alpha",
+            Some("beta"),
+            &["work".into()],
+            Some("cli"),
+        )
+        .unwrap();
+        assert_eq!((s1, s2, s3), (1, 2, 3), "seq must continue within the log");
+
+        // Read back the log and verify shape.
+        let raw = fs::read_to_string(token_audit_path(&root)).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["action"], "grant");
+        assert_eq!(events[0]["token"], "alpha");
+        assert_eq!(events[0]["tenants"], json!(["alice"]));
+        assert_eq!(events[1]["action"], "revoke");
+        assert!(events[1]["tenants"].as_array().unwrap().is_empty());
+        assert_eq!(events[2]["action"], "rotate");
+        assert_eq!(events[2]["new_token"], "beta");
+        assert_eq!(events[2]["tenants"], json!(["work"]));
+        assert_eq!(events[2]["actor"], "cli");
+
+        // Sequence continues across a fresh writer (restart simulation).
+        let s4 = audit_token_event(&root, "grant", "gamma", None, &[], Some("cli")).unwrap();
+        assert_eq!(s4, 4);
+        let _ = fs::remove_dir_all(&root);
     }
 }

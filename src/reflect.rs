@@ -12,6 +12,8 @@
 
 use crate::consolidate::{ConsolidateOptions, Consolidation};
 use crate::memory::MemoryStore;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 pub type Result<T> = crate::memory::Result<T>;
 
@@ -206,6 +208,74 @@ impl ScheduleFile {
     }
 }
 
+/// Cached schedule snapshot: the file fingerprint plus the parsed file
+/// (None when there is no schedule file / it failed to parse).
+type CachedSchedule = Option<((std::time::SystemTime, u64), Option<ScheduleFile>)>;
+
+/// Process-wide cache of the parsed `schedule.json`, invalidated when the
+/// file's mtime+size change. `get()` returns the current snapshot (or None
+/// when there is no schedule file); missing/invalid files resolve to None
+/// with a stderr note, and a later fixed file reloads automatically.
+pub struct ScheduleCache {
+    root: PathBuf,
+    state: std::sync::Mutex<CachedSchedule>,
+}
+
+impl ScheduleCache {
+    pub fn shared(root: &Path) -> &'static ScheduleCache {
+        // One cache per tenants-root: different roots (tests, multi-instance
+        // servers) must not share state, otherwise a cached schedule from
+        // one root would leak into another.
+        static CACHES: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<PathBuf, &'static ScheduleCache>>,
+        > = std::sync::OnceLock::new();
+        let caches = CACHES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let key = root.to_path_buf();
+        let mut guard = caches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entry(key).or_insert_with(|| {
+            Box::leak(Box::new(ScheduleCache {
+                root: root.to_path_buf(),
+                state: std::sync::Mutex::new(None),
+            }))
+        })
+    }
+
+    fn fingerprint(&self) -> Option<(std::time::SystemTime, u64)> {
+        let path = self.root.join(SCHEDULE_FILE);
+        let meta = fs::metadata(&path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
+    /// Current schedules: Some(file) when schedule.json exists and parses,
+    /// None otherwise. Reloads on fingerprint change.
+    pub fn get(&self) -> Option<ScheduleFile> {
+        let fingerprint = self.fingerprint();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (&*state, fingerprint) {
+            // Same file, already parsed (or known-missing) → reuse.
+            (Some((seen_fp, cached)), Some(fp)) if *seen_fp == fp => cached.clone(),
+            (None, None) => None,
+            // File changed (or appeared/vanished) → reload.
+            _ => match ScheduleFile::load(&self.root) {
+                Ok(file) => {
+                    let fp = fingerprint.unwrap_or((std::time::SystemTime::UNIX_EPOCH, 0));
+                    *state = Some((fp, file.clone()));
+                    file
+                }
+                Err(e) => {
+                    eprintln!("schedule.json reload failed (keeping old rules): {e}");
+                    state.as_ref().and_then(|(_, f)| f.clone())
+                }
+            },
+        }
+    }
+}
+
 /// Run one reflection pass over every tenant that has a schedule. Returns
 /// the number of tenants whose pass failed (0 = all healthy). Used by the
 /// stdio scheduler thread and the HTTP background task alike; entries that
@@ -214,7 +284,11 @@ pub fn run_scheduled_pass(
     registry: &crate::tenant::TenantRegistry,
     fallback_secs: u64,
 ) -> crate::memory::Result<usize> {
-    let schedules = ScheduleFile::load(registry.root())?;
+    // Reload schedule.json only when it changed (mtime check): the file is
+    // read once per cache lifetime, so per-pass overhead is two stat calls
+    // instead of a full read+parse — and edits still take effect on the
+    // next pass without a restart.
+    let schedules = ScheduleCache::shared(registry.root()).get();
     let mut failures = 0usize;
     for summary in registry.list()? {
         let options = match &schedules {
@@ -582,6 +656,93 @@ mod tests {
             "alice consolidated (2 episodes + 1 fact)"
         );
         assert_eq!(bob.lock().unwrap().len(), 2, "bob disabled, untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn schedule_cache_reloads_when_file_changes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "remember-sched-cache-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // The shared cache keys on the root path; test with a fresh root so
+        // other tests' cached state cannot interfere.
+        let cache = ScheduleCache {
+            root: root.clone(),
+            state: std::sync::Mutex::new(None),
+        };
+
+        // No file yet → None.
+        assert!(cache.get().is_none());
+
+        // Write a file → Some with the right rules.
+        std::fs::write(
+            root.join(SCHEDULE_FILE),
+            r#"{"default": {"every_secs": 60, "threshold": 0.3}}"#,
+        )
+        .unwrap();
+        let first = cache.get().unwrap();
+        assert!((first.resolve("anyone", 60).unwrap().consolidate_threshold - 0.3).abs() < 1e-6);
+
+        // Unchanged file → same cached snapshot (same object semantics:
+        // identical rules, one parse).
+        let again = cache.get().unwrap();
+        assert!((again.resolve("anyone", 60).unwrap().consolidate_threshold - 0.3).abs() < 1e-6);
+
+        // Edit the file (different content, ensure mtime changes) → reload
+        // with the new rules.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(
+            root.join(SCHEDULE_FILE),
+            r#"{"default": {"every_secs": 120, "threshold": 0.8}}"#,
+        )
+        .unwrap();
+        let reloaded = cache.get().unwrap();
+        assert!(
+            (reloaded
+                .resolve("anyone", 60)
+                .unwrap()
+                .consolidate_threshold
+                - 0.8)
+                .abs()
+                < 1e-6,
+            "edited schedule.json must be picked up without a restart"
+        );
+
+        // Corrupt the file → the old rules keep serving (no crash), and a
+        // later valid file reloads.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(root.join(SCHEDULE_FILE), "not json").unwrap();
+        let degraded = cache.get().unwrap();
+        assert!(
+            (degraded
+                .resolve("anyone", 60)
+                .unwrap()
+                .consolidate_threshold
+                - 0.8)
+                .abs()
+                < 1e-6,
+            "corrupt schedule.json must not drop the previous rules"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(
+            root.join(SCHEDULE_FILE),
+            r#"{"default": {"every_secs": 0}}"#,
+        )
+        .unwrap();
+        let disabled = cache.get();
+        assert!(
+            disabled.and_then(|f| f.resolve("anyone", 60)).is_none(),
+            "every_secs 0 disables reflection for every tenant"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

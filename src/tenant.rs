@@ -83,6 +83,12 @@ impl TenantRegistry {
         &self.root
     }
 
+    /// The agent id every store in this registry loads with (stamped on
+    /// new entries; used by doctor to load stores the same way).
+    pub fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
     /// Load (and memoise) the store backing one tenant. The file is only
     /// created on the first write — a read-only lookup never touches disk.
     pub fn store(&self, id: &str) -> crate::memory::Result<Arc<Mutex<MemoryStore>>> {
@@ -97,6 +103,12 @@ impl TenantRegistry {
         let shared = Arc::new(Mutex::new(store));
         lock_map(&self.cache).insert(id.to_string(), shared.clone());
         Ok(shared)
+    }
+
+    /// The store file path for a tenant (without loading it). Validated
+    /// like `store` so callers cannot escape the root.
+    pub fn store_path(&self, id: &str) -> crate::memory::Result<PathBuf> {
+        self.path_for(id)
     }
 
     fn path_for(&self, id: &str) -> crate::memory::Result<PathBuf> {
