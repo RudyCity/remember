@@ -3,6 +3,41 @@
 Panduan kerja untuk agen yang mengerjakan repo ini. Aturan di sini adalah
 keputusan operator yang sudah ditetapkan — jangan dilanggar diam-diam.
 
+## Disiplin eksekusi — WAJIB (skill `instruction-fidelity`)
+
+Setiap turn, sebelum aksi apa pun: panggil tool `skill` dengan nama
+`instruction-fidelity` (terpasang global di
+`%USERPROFILE%\.agents\skills\instruction-fidelity`, SKILL.md v2.5.96)
+lalu jalankan kontraknya sampai selesai. Berlaku untuk SEMUA tugas —
+coding, debug, refactor, UI/UX, audit, review, delegasi subagent — bukan
+hanya saat skill disebut namanya. `SKILL.md` menang bila ada konflik
+dengan ringkasan ini.
+
+1. **Deklarasi intent sekali per turn**: maksud, scope file, rencana,
+   batasan (`C⁻`). Aksi destruktif/eksternal/ireversibel/mahal/shared-
+   owner berhenti dan tunggu "Lanjut"; permintaan read-only atau
+   eksplisit berisiko rendah langsung jalan. Langkah berikutnya dibuka
+   dengan hasil tool sebelumnya (temuan/error/file:line), bukan
+   deklarasi ulang.
+2. **Preflight & read-before-write**: `git status` dulu — pekerjaan
+   paralel aktif (lihat aturan keras no. 5) — lalu baca file sebelum
+   mengedit.
+3. **Diff minimal**: tanpa reformat/refactor liar, tanpa dependency baru
+   yang tidak diminta.
+4. **Selesaikan 100%**: semua caller, test, dan edge case in-scope;
+   tidak ada `TODO`/stub, tidak memulangkan sisa pekerjaan ke operator.
+5. **Bukti terminal**: build/test/CLI dengan exit code 0 sebelum klaim
+   selesai; kutip output nyata, bukan penjelasan teori. `Bukti SC` 1–3
+   screenshot hanya bila tugas menyentuh UI/visual/artefak render.
+6. **Circuit breaker**: 2× gagal dengan akar masalah sama → stop variasi
+   serupa, ganti hipotesis, atau laporkan `BLOCKED` dengan bukti terminal.
+7. **Laporan ringkas**: status `DONE`/`PARTIAL`/`BLOCKED`, link file yang
+   berubah, lalu Opsi C (tabel keputusan untuk tugas multi-file, 1–2
+   baris untuk tugas kecil) tanpa filler.
+
+Jangan menyalin isi skill ke repo ini — rujuk nama skill-nya saja. Update
+skill: `git -C "$env:USERPROFILE\.agents\skills\instruction-fidelity" pull`.
+
 ## Identitas proyek
 
 - Nama/brand: **`remember`** (binary dan crate, bukan `agent-memory`).
