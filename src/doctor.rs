@@ -532,7 +532,10 @@ fn check_tenants(report: &mut DoctorReport, options: &DoctorOptions) {
                 .filter_map(|entry| {
                     let path = entry.path();
                     if path.extension()?.to_str()? == crate::tenant::TENANT_EXT {
-                        path.file_stem()?.to_str().map(str::to_string)
+                        path.file_stem()?
+                            .to_str()
+                            .filter(|id| !crate::tenant::is_sidecar_id(id))
+                            .map(str::to_string)
                     } else {
                         None
                     }
@@ -586,7 +589,7 @@ fn check_tenants(report: &mut DoctorReport, options: &DoctorOptions) {
     }
 
     // Audit continuity per tenant with a log.
-    let audit_dir = root.join("audit");
+    let audit_dir = crate::audit::audit_dir(&root);
     let audit_files: Vec<String> = fs::read_dir(&audit_dir)
         .map(|entries| {
             entries
@@ -609,7 +612,7 @@ fn check_tenants(report: &mut DoctorReport, options: &DoctorOptions) {
     for tenant in audit_files {
         // Count malformed lines first: Auditor::read silently skips them,
         // so a corrupted tail would otherwise look like a clean log.
-        let audit_path = root.join("audit").join(format!("{tenant}.jsonl"));
+        let audit_path = audit_dir.join(format!("{tenant}.jsonl"));
         let malformed = fs::read_to_string(&audit_path)
             .map(|raw| {
                 raw.lines()
@@ -900,7 +903,7 @@ mod tests {
     #[test]
     fn audit_seq_gaps_are_warnings() {
         let root = temp_root("audit-gap");
-        let audit_dir = root.join("audit");
+        let audit_dir = crate::audit::audit_dir(&root);
         fs::create_dir_all(&audit_dir).unwrap();
         // seq 1, 2, 5 — a hole at 3/4 (e.g. hand-edited or truncated log).
         let lines = [
@@ -1054,7 +1057,7 @@ mod tests {
     #[test]
     fn malformed_audit_lines_warn() {
         let root = temp_root("audit-malformed");
-        let audit_dir = root.join("audit");
+        let audit_dir = crate::audit::audit_dir(&root);
         fs::create_dir_all(&audit_dir).unwrap();
         let good = serde_json::json!({"ts":1,"seq":1,"tool":"remember_add","tenant":"t9"});
         fs::write(

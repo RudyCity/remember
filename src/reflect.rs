@@ -31,9 +31,8 @@ pub struct ReflectOptions {
     /// Cosine threshold for the consolidation pass. The 0.62 default suits
     /// paraphrases; conversational turns need a lower value (see README).
     pub consolidate_threshold: f32,
-    /// Hard-delete superseded entries whose validity ended more than this
-    /// many days ago. None = never hard-delete (bi-temporal history kept
-    /// forever; the store only grows by consolidation, not pruning).
+    /// Hard-delete entries superseded more than this many days ago.
+    /// None or zero keeps all history, including records with no known supersession time.
     pub prune_superseded_after_days: Option<u64>,
     /// Preview mode: compute what would happen, change nothing.
     pub dry_run: bool,
@@ -73,14 +72,20 @@ pub fn reflect(store: &mut MemoryStore, options: &ReflectOptions) -> Result<Refl
         report.consolidated = crate::consolidate::consolidate(store, &consolidate_options)?;
     }
 
-    if let Some(days) = options.prune_superseded_after_days {
+    if let Some(days) = options
+        .prune_superseded_after_days
+        .filter(|&days| days != 0)
+    {
         let now = now_unix();
-        let horizon = now - (days as i64).saturating_mul(86_400);
+        let age = i64::try_from(days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(86_400);
+        let horizon = now.saturating_sub(age);
         let prunable: Vec<String> = store
             .list(None, usize::MAX)
             .into_iter()
             .filter(|e| e.superseded_by.is_some())
-            .filter(|e| e.valid_until.is_some_and(|until| until <= horizon))
+            .filter(|e| e.superseded_at.is_some_and(|at| at <= horizon))
             .map(|e| e.id)
             .collect();
         if options.dry_run {
@@ -96,6 +101,40 @@ pub fn reflect(store: &mut MemoryStore, options: &ReflectOptions) -> Result<Refl
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+#[test]
+fn reflection_keeps_newly_superseded_historical_entries() {
+    use crate::memory::MemoryKind;
+    let mut store = MemoryStore::in_memory("reflection");
+    for (text, occurred_at) in [
+        ("Alice grows basil", 1_000),
+        ("Alice grows basil in pots", 2_000),
+    ] {
+        store
+            .remember_no_dedup(
+                text,
+                MemoryKind::Episodic,
+                vec![],
+                0.5,
+                None,
+                None,
+                Some(occurred_at),
+            )
+            .unwrap();
+    }
+    let report = reflect(
+        &mut store,
+        &ReflectOptions {
+            consolidate_threshold: 0.1,
+            ..ReflectOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.consolidated.len(), 1);
+    assert!(report.pruned.is_empty());
+    assert_eq!(store.len(), 3);
 }
 
 impl ReflectReport {

@@ -120,13 +120,13 @@ keputusan operator yang sudah ditetapkan — jangan dilanggar diam-diam.
 | LoCoMo QA held-out conv4–6 (660 q) | additive, window=2, dates, top-20, reader GLM-free | judge GLM 0,676 overall / 0,640 answerable-only; multi-hop 25/98 |
 | LoCoMo QA conv-4 (260 q) | sama, dinilai DeepSeek (cross-family) | 0,669 overall / 0,603 answerable-only |
 | LoCoMo QA conv-4, dua-pass multi v2 (260 q) | additive, `--reader-mode multi --multi-hop`, max_tokens 512 + eskalasi, guard premis palsu | judge GLM **0,804** overall / 0,759 answerable-only; judge DeepSeek 0,773 / 0,719; multi-hop 17/37 |
-| LoCoMo QA held-out 660 q, dua-pass multi v2 | sama, conv-4 (260) + conv-5–6 (400) | judge GLM **0,792** overall / **0,742** answerable-only; judge DeepSeek lintas-keluarga 0,764 / 0,704; multi-hop 47/98 (GLM) / 37/98 (DeepSeek) |
+| LoCoMo QA gabungan 660 q, dua-pass multi v2 | conv-4 pengembangan (260) + conv-5–6 evaluasi (400); bukan equal-context dengan short | judge GLM **0,792** overall / **0,742** non-adversarial; judge DeepSeek lintas-keluarga 0,764 / 0,704; multi-hop 47/98 (GLM) / 37/98 (DeepSeek) |
 | LoCoMo QA conv-4, prompt-mode sweep (short/timeline/temporal) | reader GLM-free sama, judge GLM | short **0,685** > temporal 0,627 > timeline 0,623 — semua variasi prompt DITOLAK; temporal kategori sendiri 13/40 vs short 21/40 |
 
-Posisi vs sistem besar: menang retrieval @5 di LME-S; kalah tipis
-strict@10 LME-S (−3 soal); kalah retrieval LoCoMo@10 session-level
-(0,871 vs 0,939); kalah QA judge (Uteke 0,722, Becos 0,797+) karena
-kelas reader flash-free. **Superioritas keseluruhan belum terbukti.**
+Perbandingan LME-S belum setara: `remember` mencakup 500 soal, Uteke
+470. Bandingkan kembali pada subset yang sama. Skor LoCoMo historis
+menggunakan anggaran bukti dan protokol judge yang berbeda dari sistem
+terbitan. **Superioritas keseluruhan belum terbukti.**
 
 ## Hal yang sudah diukur dan DITOLAK — jangan diulang tanpa alasan baru
 
@@ -149,10 +149,11 @@ kelas reader flash-free. **Superioritas keseluruhan belum terbukti.**
 
 - Dataset: `data/locomo10.json`, `data/longmemeval_s_cleaned.json`.
 - Mapping kategori LoCoMo terverifikasi: 1=multi-hop, 2=temporal,
-  3=open-domain, 4=single-hop, 5=adversarial. Gold adversarial = string
-  kosong; skornya **abstention**, bukan token overlap.
-- Held-out = percakapan 4–6 (skip-items 3,4,5; total 660 soal) — jangan
-  tuning di atasnya lalu melaporkannya sebagai held-out.
+  3=open-domain, 4=single-hop, 5=adversarial. Gold kosong diuji dengan
+  **abstention**. Kategori 5 juga punya beberapa gold non-kosong; metrik
+  yang mengecualikan seluruh kategori 5 harus diberi label non-adversarial.
+- Jangan melaporkan percakapan yang dipakai tuning sebagai holdout.
+  Untuk pembacaan v2, pisahkan conv-4 (pengembangan) dari conv-5–6 (evaluasi).
 - Judge idealnya keluarga berbeda dari reader. Efek ganti-judge terukur
   ±2 poin; bias self-family GLM terukur +1,6 poin — selalu nyatakan.
 - Setiap angka yang diklaim harus punya receipt JSON di `bench-results/`

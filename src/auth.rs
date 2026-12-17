@@ -52,19 +52,22 @@ fn tokens_path(root: &Path) -> PathBuf {
 
 impl TokenFile {
     /// Load and parse `tokens.json`; a missing file means "no per-tenant
-    /// auth" (Ok(None)). Malformed entries are reported, not fatal, so one
-    /// typo does not take the whole server down.
+    /// auth" (Ok(None)). An unreadable or malformed file is an error.
     pub fn load(root: &Path) -> crate::memory::Result<Option<Self>> {
         let path = tokens_path(root);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = std::fs::read_to_string(&path)?;
-        if raw.trim().is_empty() {
-            return Ok(None);
-        }
-        let file: Self =
-            serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let file: Self = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "invalid token policy at {}:{}:{}",
+                path.display(),
+                e.line(),
+                e.column()
+            )
+        })?;
         // Validate tenant ids eagerly so a bad grant is caught at startup
         // rather than when the token is first used.
         for (token, grant) in file.grants.iter() {
@@ -73,7 +76,7 @@ impl TokenFile {
             }
             for tenant in &grant.tenants {
                 crate::tenant::validate_tenant_id(tenant)
-                    .map_err(|e| format!("{}: token '{token}': {e}", path.display()))?;
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
             }
         }
         Ok(Some(file))
@@ -97,9 +100,7 @@ impl TokenFile {
             .collect()
     }
 
-    /// Save atomically (tmp + rename, with the Windows truncation fallback
-    /// the other JSON files use). Client ids are validated first so a
-    /// hostile key can never reach disk.
+    /// Replace the live policy atomically, without truncating it in place.
     pub fn save_as(&self, root: &Path, _actor: Option<&str>) -> crate::memory::Result<()> {
         for token in self.grants.keys() {
             if token.trim().is_empty() {
@@ -112,11 +113,7 @@ impl TokenFile {
                 fs::create_dir_all(parent)?;
             }
         }
-        let tmp = path.with_extension("json.tmp");
-        let body = serde_json::to_string_pretty(self)?;
-        fs::write(&tmp, &body).or_else(|_| fs::write(&path, &body))?;
-        fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &body))?;
-        Ok(())
+        crate::memory::atomic_write(&path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Save without an actor label (compat wrapper).
@@ -150,27 +147,16 @@ impl TokenFile {
 }
 
 /// Audit event for a token lifecycle change, appended to
-/// `<tenants-root>/audit/auth.jsonl`:
-///
-/// ```json
-/// {"ts":1773600000,"seq":3,"action":"rotate","token":"alpha","new_token":"beta","tenants":["work"],"actor":"cli"}
-/// ```
-///
-/// Token values in revoke/rotate events are the **old** keys (already dead
-/// when logged); `new_token` on rotate is the fresh credential the operator
-/// just received, so the log itself contains one live secret — document
-/// this when sharing the audit trail.
+/// `<tenants-root>/admin-audit/auth.jsonl`. Bearer values are never logged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenAuditEvent {
     pub ts: i64,
     pub seq: u64,
     /// grant | revoke | rotate
     pub action: String,
-    /// The primary token the action touched (old key for rotate).
-    pub token: String,
-    /// rotate only: the fresh replacement token.
+    /// Client label for subscription events only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_token: Option<String>,
+    pub client: Option<String>,
     /// Tenants now granted (post-change snapshot; empty for revoke).
     #[serde(default)]
     pub tenants: Vec<String>,
@@ -180,7 +166,7 @@ pub struct TokenAuditEvent {
 }
 
 fn token_audit_path(root: &Path) -> PathBuf {
-    root.join("audit").join("auth.jsonl")
+    root.join("admin-audit").join("auth.jsonl")
 }
 
 /// Append one token lifecycle event to the auth audit log. Failures are
@@ -190,7 +176,7 @@ pub fn audit_token_event(
     root: &Path,
     action: &str,
     token: &str,
-    new_token: Option<&str>,
+    _new_token: Option<&str>,
     tenants: &[String],
     actor: Option<&str>,
 ) -> crate::memory::Result<u64> {
@@ -198,6 +184,7 @@ pub fn audit_token_event(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let _lock = crate::memory::StoreLock::acquire(&path)?;
     // Sequence continues across restarts, same convention as store audits.
     let mut last = 0u64;
     if path.exists() {
@@ -223,8 +210,7 @@ pub fn audit_token_event(
             .unwrap_or(0),
         seq,
         action: action.to_string(),
-        token: token.to_string(),
-        new_token: new_token.map(str::to_string),
+        client: matches!(action, "subscribe" | "unsubscribe").then(|| token.to_string()),
         tenants: tenants.to_vec(),
         actor: actor.map(str::to_string),
     };
@@ -472,12 +458,12 @@ mod tests {
             .collect();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0]["action"], "grant");
-        assert_eq!(events[0]["token"], "alpha");
+        assert!(!raw.contains("alpha"));
         assert_eq!(events[0]["tenants"], json!(["alice"]));
         assert_eq!(events[1]["action"], "revoke");
         assert!(events[1]["tenants"].as_array().unwrap().is_empty());
         assert_eq!(events[2]["action"], "rotate");
-        assert_eq!(events[2]["new_token"], "beta");
+        assert!(!raw.contains("beta"));
         assert_eq!(events[2]["tenants"], json!(["work"]));
         assert_eq!(events[2]["actor"], "cli");
 

@@ -7,6 +7,7 @@ use crate::memory::{
 use dataset::{BenchItem, BenchQuestion, DatasetFormat};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -125,6 +126,8 @@ fn is_abstention(prediction: &str) -> bool {
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct PredictionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
     pub category: String,
     pub question: String,
     pub gold: String,
@@ -473,13 +476,17 @@ fn extract_turn_facts(reader: &dyn reader::Reader, turns: &[Turn], parallel: usi
 }
 
 /// Parse a judge reply: the first word decides.
-fn parse_judge_answer(text: &str) -> bool {
+fn parse_judge_answer(text: &str) -> std::result::Result<bool, String> {
     let lowered = text.to_lowercase();
     let first = lowered
         .split(|c: char| !c.is_alphabetic())
         .find(|t| !t.is_empty())
         .unwrap_or("");
-    first == "yes"
+    match first {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err("judge did not return YES or NO".into()),
+    }
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -504,6 +511,23 @@ pub fn judge_predictions(
     records: &[PredictionRecord],
     parallel: usize,
 ) -> Result<JudgeReport> {
+    if records.is_empty() {
+        return Err("no predictions to judge".into());
+    }
+    let mut ids = HashSet::new();
+    let identified = records
+        .first()
+        .is_some_and(|record| record.question_id.is_some());
+    for record in records {
+        if record.question_id.is_some() != identified {
+            return Err("cannot judge mixed legacy and identified prediction rows".into());
+        }
+        if let Some(id) = &record.question_id {
+            if !ids.insert(id) {
+                return Err(format!("duplicate prediction id '{id}'").into());
+            }
+        }
+    }
     let prompts: Vec<String> = records
         .iter()
         .map(|r| {
@@ -526,7 +550,7 @@ pub fn judge_predictions(
     let mut verdicts: Vec<Option<bool>> = vec![None; records.len()];
     let judge_one = |idx: usize, prompt: &str| -> (usize, std::result::Result<bool, String>) {
         match reader.answer(prompt, &[]) {
-            Ok(text) => (idx, Ok(parse_judge_answer(&text))),
+            Ok(text) => (idx, parse_judge_answer(&text)),
             Err(e) => (idx, Err(e.to_string())),
         }
     };
@@ -650,16 +674,36 @@ pub fn run_bench(
     let mut f1_sum = 0.0;
     let mut containment_sum = 0.0;
     let mut latency_sum = 0.0;
-    let mut prediction_records: Vec<PredictionRecord> = Vec::new();
-    let mut flushed_predictions = 0usize;
+    let mut predictions = options
+        .predictions_out
+        .as_ref()
+        .map(|path| {
+            let mut partial = path.as_os_str().to_os_string();
+            partial.push(".partial");
+            let partial = std::path::PathBuf::from(partial);
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&partial)
+                .map_err(|e| {
+                    format!(
+                        "cannot create fresh predictions at {}: {e}",
+                        partial.display()
+                    )
+                })?;
+            Ok::<_, Box<dyn std::error::Error>>((partial, path, file))
+        })
+        .transpose()?;
 
-    for item in items
+    for (item_idx, item) in items
         .iter()
+        .enumerate()
         .skip(options.skip_items)
         .take(options.limit_items.unwrap_or(usize::MAX))
     {
         report.items += 1;
         let mut store = MemoryStore::in_memory("bench");
+        store.freeze_recall_access();
         if let Some(embedder) = &options.embedder {
             store.set_embedder(embedder.clone());
         }
@@ -676,7 +720,7 @@ pub fn run_bench(
             .take(options.limit_questions.unwrap_or(usize::MAX))
             .collect();
 
-        // Phase 1 (sequential, mutates store): recall for every question,
+        // Phase 1: recall for every question without changing ranking metadata,
         // keeping per-question hop groups so the two-pass reader can walk
         // them when `--reader-mode multi` is active.
         let mut all_hits: Vec<Vec<ScoredEntry>> = Vec::with_capacity(questions.len());
@@ -739,6 +783,13 @@ pub fn run_bench(
             all_hits.push(hits);
             all_hop_groups.push(hops);
         }
+        if store.used_hashing_fallback() {
+            return Err(format!(
+                "embedding fallback on benchmark item '{}'; run stopped before scoring",
+                item.id
+            )
+            .into());
+        }
         // Phase 2 (optionally parallel): reader answers. `--reader-mode
         // multi` drives the two-pass plan-then-answer reader over the hop
         // groups; every other mode uses the single-shot Reader surface.
@@ -788,12 +839,23 @@ pub fn run_bench(
         for (idx, question) in questions.iter().enumerate() {
             let hits = &all_hits[idx];
             let predicted = &answers[idx];
-            prediction_records.push(PredictionRecord {
-                category: question.category.clone(),
-                question: question.question.clone(),
-                gold: question.answer.clone(),
-                predicted: predicted.clone(),
-            });
+            if let Some((_, _, file)) = predictions.as_mut() {
+                serde_json::to_writer(
+                    &mut *file,
+                    &PredictionRecord {
+                        question_id: Some(format!(
+                            "{}:{item_idx}:{}:{idx}",
+                            format.as_str(),
+                            item.id
+                        )),
+                        category: question.category.clone(),
+                        question: question.question.clone(),
+                        gold: question.answer.clone(),
+                        predicted: predicted.clone(),
+                    },
+                )?;
+                file.write_all(b"\n")?;
+            }
             report.questions += 1;
 
             let (f1, contained) = if question.answer.trim().is_empty() {
@@ -926,53 +988,16 @@ pub fn run_bench(
                         containment_sum,
                         latency_sum,
                     );
-                    if let Ok(json) = snap.to_json() {
-                        if let Err(e) = std::fs::write(path, json) {
-                            eprintln!("checkpoint write failed: {e}");
-                        }
-                    }
-                }
-                // Incrementally flush new predictions so a killed run still
-                // leaves judgeable records behind (final write rewrites all).
-                if let Some(path) = &options.predictions_out {
-                    if prediction_records.len() > flushed_predictions {
-                        use std::io::Write as _;
-                        let mut text = String::new();
-                        for record in &prediction_records[flushed_predictions..] {
-                            if let Ok(line) = serde_json::to_string(record) {
-                                text.push_str(&line);
-                                text.push('\n');
-                            }
-                        }
-                        match std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(path)
-                            .and_then(|mut file| file.write_all(text.as_bytes()))
-                        {
-                            Ok(()) => flushed_predictions = prediction_records.len(),
-                            Err(e) => eprintln!("predictions flush failed: {e}"),
-                        }
-                    }
+                    crate::memory::atomic_write(path, snap.to_json()?.as_bytes())?;
                 }
             }
         }
     }
 
-    if let Some(path) = &options.predictions_out {
-        let mut text = String::new();
-        for record in &prediction_records {
-            match serde_json::to_string(record) {
-                Ok(line) => {
-                    text.push_str(&line);
-                    text.push('\n');
-                }
-                Err(e) => eprintln!("prediction serialization failed: {e}"),
-            }
-        }
-        if let Err(e) = std::fs::write(path, text) {
-            eprintln!("predictions write failed: {e}");
-        }
+    if let Some((partial, path, file)) = predictions {
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(partial, path)?;
     }
 
     Ok(snapshot(
@@ -1078,12 +1103,34 @@ mod tests {
 
     #[test]
     fn judge_answer_parsing() {
-        assert!(parse_judge_answer("YES"));
-        assert!(parse_judge_answer("Yes, the predicted answer matches."));
-        assert!(!parse_judge_answer("NO"));
-        assert!(!parse_judge_answer("No, it does not match."));
-        assert!(parse_judge_answer("  yes\nCorrect."));
-        assert!(!parse_judge_answer(""));
+        assert_eq!(parse_judge_answer("YES"), Ok(true));
+        assert_eq!(
+            parse_judge_answer("Yes, the predicted answer matches."),
+            Ok(true)
+        );
+        assert_eq!(parse_judge_answer("NO"), Ok(false));
+        assert_eq!(parse_judge_answer("No, it does not match."), Ok(false));
+        assert_eq!(parse_judge_answer("  yes\nCorrect."), Ok(true));
+        assert!(parse_judge_answer("").is_err());
+        assert!(parse_judge_answer("Unavailable").is_err());
+    }
+
+    #[test]
+    fn judge_rejects_empty_or_duplicate_predictions() {
+        let reader = reader::ExtractiveReader;
+        assert!(judge_predictions(&reader, &[], 4).is_err());
+        let record = PredictionRecord {
+            question_id: Some("locomo:0:fixture:0".into()),
+            category: "single-hop".into(),
+            question: "Who grows basil?".into(),
+            gold: "Alice".into(),
+            predicted: "Alice".into(),
+        };
+        let result = judge_predictions(&reader, &[record.clone(), record], 4);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate prediction"));
     }
 
     #[test]

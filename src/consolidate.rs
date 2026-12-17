@@ -39,34 +39,22 @@ fn cluster_entries(
     session_scoped: bool,
 ) -> Vec<Vec<crate::memory::MemoryEntry>> {
     let now = now_unix();
-    let pre_pool: Vec<crate::memory::MemoryEntry> = store
+    let pool: Vec<_> = store
         .list(None, usize::MAX)
         .into_iter()
         .filter(|e| kinds.contains(&e.kind) && !e.expired(now) && e.superseded_by.is_none())
-        .collect();
-    let pool: Vec<crate::memory::MemoryEntry> = pre_pool
-        .clone()
-        .into_iter()
-        .filter(|e| {
-            if session_scoped {
-                // Session-scoped clustering: entries must carry a session tag
-                // shared with at least one other eligible entry.
-                let tagged = e.tags.iter().any(|t| t.starts_with("session:"));
-                if !tagged {
-                    return false;
+        .filter_map(|entry| {
+            let session = if session_scoped {
+                let mut sessions = entry.tags.iter().filter(|tag| tag.starts_with("session:"));
+                let first = sessions.next()?;
+                if sessions.any(|other| other != first) {
+                    return None;
                 }
-                let shared = pre_pool.iter().any(|other| {
-                    other.id != e.id
-                        && other
-                            .tags
-                            .iter()
-                            .any(|t| t.starts_with("session:") && e.tags.contains(t))
-                });
-                if !shared {
-                    return false;
-                }
-            }
-            true
+                Some(first.clone())
+            } else {
+                None
+            };
+            Some((entry, session))
         })
         .collect();
     if pool.is_empty() {
@@ -76,10 +64,12 @@ fn cluster_entries(
     // Vector per entry: stored vector when fresh, else hashing vector.
     let vectors: Vec<Vec<f32>> = pool
         .iter()
-        .map(|e| match (&e.embedding, e.embedding_model.as_deref()) {
-            (Some(v), Some(model)) if model == store.embedder_name() => v.clone(),
-            _ => crate::memory::embed_text(&e.content),
-        })
+        .map(
+            |(e, _)| match (&e.embedding, e.embedding_model.as_deref()) {
+                (Some(v), Some(model)) if model == store.embedder_name() => v.clone(),
+                _ => crate::memory::embed_text(&e.content),
+            },
+        )
         .collect();
 
     let n = pool.len();
@@ -93,6 +83,9 @@ fn cluster_entries(
     }
     for i in 0..n {
         for j in (i + 1)..n {
+            if pool[i].1 != pool[j].1 {
+                continue;
+            }
             let similarity = cosine(&vectors[i], &vectors[j]);
             if similarity >= threshold as f64 {
                 let (a, b) = (find(&mut parent, i), find(&mut parent, j));
@@ -113,7 +106,7 @@ fn cluster_entries(
     let mut out: Vec<Vec<crate::memory::MemoryEntry>> = clusters
         .into_values()
         .filter(|members| members.len() >= 2)
-        .map(|members| members.iter().map(|&i| pool[i].clone()).collect())
+        .map(|members| members.iter().map(|&i| pool[i].0.clone()).collect())
         .collect();
     out.sort_by_key(|members| std::cmp::Reverse(members.len()));
     out
@@ -132,6 +125,32 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     } else {
         dot / (na * nb)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn session_scoped_clusters_do_not_join_other_sessions() {
+    let mut store = MemoryStore::in_memory("sessions");
+    for tag in ["session:first", "session:second"] {
+        for content in ["Gardening grows basil", "Gardening grows basil in pots"] {
+            store
+                .remember_no_dedup(
+                    content,
+                    MemoryKind::Episodic,
+                    vec![tag.into()],
+                    0.5,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+    }
+    let clusters = cluster_entries(&store, &[MemoryKind::Episodic], 0.1, true);
+    assert_eq!(clusters.len(), 2);
+    assert!(clusters
+        .iter()
+        .all(|group| group.len() == 2 && group[0].tags == group[1].tags));
 }
 
 /// Extractive distillation: the longest member turns, compressed by keeping
@@ -287,22 +306,12 @@ pub fn consolidate(
             });
             continue;
         }
-        let entry = store.remember_at(
-            &fact,
-            MemoryKind::Semantic,
-            tags,
-            importance,
-            None,
-            None,
-            occurred_at,
-        )?;
-        // Supersede members only after the fact is durably stored.
-        for member in members {
-            let _ = store.supersede(&member.id, &entry.id);
-        }
+        let source_ids: Vec<_> = members.iter().map(|member| member.id.clone()).collect();
+        let entry =
+            store.commit_consolidation(&fact, tags, importance, occurred_at, &source_ids)?;
         results.push(Consolidation {
             fact,
-            source_ids: members.iter().map(|m| m.id.clone()).collect(),
+            source_ids,
             new_entry_id: Some(entry.id),
         });
     }

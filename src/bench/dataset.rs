@@ -191,15 +191,7 @@ fn parse_locomo_item(item: &Value) -> BenchItem {
                 5 => "adversarial".to_string(),
                 other => format!("cat-{other}"),
             };
-            let evidence_tags = entry["evidence"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .map(|e| value_to_string(e).to_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let evidence_tags = locomo_evidence_tags(&entry["evidence"]);
             questions.push(BenchQuestion {
                 category,
                 question: value_to_string(&entry["question"]),
@@ -214,6 +206,31 @@ fn parse_locomo_item(item: &Value) -> BenchItem {
         turns: all_turns,
         questions,
     }
+}
+
+fn locomo_evidence_tags(evidence: &Value) -> Vec<String> {
+    evidence
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .flat_map(|value| value.split(|c: char| !c.is_ascii_alphanumeric() && c != ':'))
+        .filter(|tag| {
+            let Some((session, turn)) = tag.split_once(':') else {
+                return false;
+            };
+            let Some(session) = session.strip_prefix(['D', 'd']) else {
+                return false;
+            };
+            !session.is_empty()
+                && session.bytes().all(|b| b.is_ascii_digit())
+                && !turn.is_empty()
+                && turn.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map(str::to_ascii_lowercase)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn parse_lme_item(item: &Value) -> BenchItem {
@@ -272,5 +289,20 @@ fn parse_lme_item(item: &Value) -> BenchItem {
         id,
         turns,
         questions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn locomo_evidence_splits_bundled_dialogue_ids() {
+        assert_eq!(
+            super::locomo_evidence_tags(&serde_json::json!([
+                "D8:6; D9:17",
+                "D9:1 D4:4 D4:6",
+                "d9:17",
+            ])),
+            ["d4:4", "d4:6", "d8:6", "d9:1", "d9:17"]
+        );
     }
 }

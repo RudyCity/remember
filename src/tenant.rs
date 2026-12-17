@@ -20,6 +20,12 @@ const WINDOWS_RESERVED: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+pub(crate) fn is_sidecar_id(id: &str) -> bool {
+    ["tokens", "subscriptions", "schedule"]
+        .iter()
+        .any(|name| id.eq_ignore_ascii_case(name))
+}
+
 pub fn validate_tenant_id(id: &str) -> crate::memory::Result<()> {
     if id.is_empty() {
         return Err("tenant id must not be empty".into());
@@ -36,8 +42,15 @@ pub fn validate_tenant_id(id: &str) -> crate::memory::Result<()> {
     {
         return Err(format!("tenant id may only contain A-Z a-z 0-9 '_' '-' '.': '{id}'").into());
     }
-    if WINDOWS_RESERVED.contains(&id.to_ascii_lowercase().as_str()) {
+    let lowercase = id.to_ascii_lowercase();
+    if WINDOWS_RESERVED.contains(&lowercase.split('.').next().unwrap_or_default()) {
         return Err(format!("tenant id '{id}' is a reserved device name on Windows").into());
+    }
+    if cfg!(windows) && id != lowercase {
+        return Err("tenant ids must be lowercase on Windows".into());
+    }
+    if is_sidecar_id(id) {
+        return Err(format!("tenant id '{id}' is reserved for server configuration").into());
     }
     Ok(())
 }
@@ -60,6 +73,7 @@ pub struct TenantRegistry {
     root: PathBuf,
     agent_id: String,
     embedder: Arc<dyn Embedder>,
+    audit_enabled: std::sync::atomic::AtomicBool,
     cache: Mutex<HashMap<String, Arc<Mutex<MemoryStore>>>>,
 }
 
@@ -75,12 +89,19 @@ impl TenantRegistry {
             root,
             agent_id: agent_id.to_string(),
             embedder,
+            audit_enabled: std::sync::atomic::AtomicBool::new(crate::memory::audit_enabled()),
             cache: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    #[cfg(feature = "mcp-http")]
+    pub(crate) fn set_audit_enabled(&self, enabled: bool) {
+        self.audit_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
     /// The agent id every store in this registry loads with (stamped on
@@ -93,15 +114,22 @@ impl TenantRegistry {
     /// created on the first write — a read-only lookup never touches disk.
     pub fn store(&self, id: &str) -> crate::memory::Result<Arc<Mutex<MemoryStore>>> {
         validate_tenant_id(id)?;
-        if let Some(shared) = lock_map(&self.cache).get(id) {
+        let mut cache = lock_map(&self.cache);
+        if let Some(shared) = cache.get(id) {
             return Ok(shared.clone());
         }
         fs::create_dir_all(&self.root)?;
         let path = self.path_for(id)?;
         let mut store = MemoryStore::load(&path, &self.agent_id)?;
         store.set_embedder(self.embedder.clone());
+        store.set_audit_tenant(
+            &self.root,
+            id,
+            self.audit_enabled
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
         let shared = Arc::new(Mutex::new(store));
-        lock_map(&self.cache).insert(id.to_string(), shared.clone());
+        cache.insert(id.to_string(), shared.clone());
         Ok(shared)
     }
 
@@ -118,6 +146,13 @@ impl TenantRegistry {
     /// Every tenant file under the root, sorted by id, with entry counts.
     /// Files that fail to load (corrupt JSON) are skipped, not fatal.
     pub fn list(&self) -> crate::memory::Result<Vec<TenantSummary>> {
+        self.list_allowed(|_| true)
+    }
+
+    pub(crate) fn list_allowed(
+        &self,
+        allowed: impl Fn(&str) -> bool,
+    ) -> crate::memory::Result<Vec<TenantSummary>> {
         let mut out = Vec::new();
         if !self.root.exists() {
             return Ok(out);
@@ -134,7 +169,7 @@ impl TenantRegistry {
             })
             .collect();
         ids.sort();
-        for id in ids {
+        for id in ids.into_iter().filter(|id| allowed(id)) {
             let Ok(path) = self.path_for(&id) else {
                 continue;
             };
@@ -178,16 +213,29 @@ mod tests {
 
     #[test]
     fn tenant_ids_reject_traversal_and_reserved_names() {
-        for id in ["alice", "a1-b_c.d", "Team_42"] {
+        for id in ["alice", "a1-b_c.d", "team_42"] {
             assert!(validate_tenant_id(id).is_ok(), "{id} should be valid");
         }
         for id in [
-            "", "..", "../evil", "a/b", "a\\b", ".hidden", "-lead", "con", "nul",
+            "",
+            "..",
+            "../evil",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "-lead",
+            "con",
+            "nul",
+            "con.suffix",
+            "tokens",
+            "subscriptions",
+            "schedule",
         ] {
             assert!(validate_tenant_id(id).is_err(), "{id} should be rejected");
         }
         let long = "a".repeat(65);
         assert!(validate_tenant_id(&long).is_err());
+        assert_eq!(validate_tenant_id("Team_42").is_ok(), !cfg!(windows));
     }
 
     #[test]

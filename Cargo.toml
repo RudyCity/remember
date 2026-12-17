@@ -26,6 +26,7 @@ fastembed = { version = "7.8", default-features = false, features = ["onnx", "or
 # keeps a CLI invocation and an MCP server from interleaving read-modify-write
 # cycles on the same JSON store.
 fs4 = "0.13"
+tempfile = "3"
 # MCP streamable HTTP transport (feature `mcp-http`).
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "signal", "time", "sync"], optional = true }
 axum = { version = "0.8", features = ["json"], optional = true }

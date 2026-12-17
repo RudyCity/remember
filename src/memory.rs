@@ -88,7 +88,7 @@ impl MemoryKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: String,
     pub agent_id: String,
@@ -122,6 +122,8 @@ pub struct MemoryEntry {
     pub valid_until: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_at: Option<i64>,
     /// Free-form JSON metadata (tenant/store ids, agent ids, document ids,
     /// product ids, ...). Filterable via `remember_forget_where` and
     /// metadata-scoped recall/list; serialized with the entry everywhere.
@@ -138,11 +140,57 @@ pub struct Turn {
     pub tags: Vec<String>,
 }
 
+fn explicit_turn_session(turn: &Turn) -> Option<&str> {
+    turn.tags
+        .iter()
+        .find(|tag| tag.starts_with("session:"))
+        .map(String::as_str)
+}
+
+fn same_turn_session(a: &Turn, b: &Turn) -> bool {
+    match (explicit_turn_session(a), explicit_turn_session(b)) {
+        (None, None) => a.occurred_at == b.occurred_at,
+        (a, b) => a == b,
+    }
+}
+
+fn inferred_turn_session(turns: &[Turn]) -> Option<String> {
+    if turns.len() < 2 || explicit_turn_session(&turns[0]).is_some() {
+        return None;
+    }
+    let key = serde_json::to_string(
+        &turns
+            .iter()
+            .map(|turn| (&turn.speaker, &turn.content, turn.occurred_at))
+            .collect::<Vec<_>>(),
+    )
+    .expect("serializable turn identity");
+    Some(format!("session:ingest-{:016x}", fnv1a(&key)))
+}
+
 impl MemoryEntry {
     pub fn expired(&self, now: i64) -> bool {
         self.ttl_seconds
             .is_some_and(|ttl| now.saturating_sub(self.created_at) > ttl as i64)
     }
+}
+
+fn same_entry_payload(a: &MemoryEntry, b: &MemoryEntry) -> bool {
+    a.id == b.id
+        && a.agent_id == b.agent_id
+        && a.kind == b.kind
+        && a.content == b.content
+        && a.tags == b.tags
+        && a.importance == b.importance
+        && a.created_at == b.created_at
+        && a.ttl_seconds == b.ttl_seconds
+        && a.speaker == b.speaker
+        && a.occurred_at == b.occurred_at
+        && a.valid_from == b.valid_from
+        && a.valid_until == b.valid_until
+        && a.superseded_by == b.superseded_by
+        && a.superseded_at == b.superseded_at
+        && a.metadata == b.metadata
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +204,7 @@ pub struct ScoredEntry {
     pub cosine: f64,
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 struct StoreFile {
     entries: Vec<MemoryEntry>,
     #[serde(default)]
@@ -179,10 +227,7 @@ pub struct MemoryStore {
     /// agent loops, Rune scripts), so this turns per-query re-embedding
     /// of the whole corpus into a one-time cost.
     embedding_cache: HashMap<String, Vec<f32>>,
-    /// Entry ids present on disk when this store was loaded. Used by
-    /// read-merge-write save to distinguish "another process added this"
-    /// (keep) from "this process deleted this" (do not resurrect).
-    loaded_ids: HashSet<String>,
+    persisted: StoreFile,
     /// SQLite connection when the store path ends in .db/.sqlite/.sqlite3
     /// (feature `sqlite`); None means the JSON file backend. Read by
     /// save/fts paths under `cfg(feature = "sqlite")`; clippy only sees the
@@ -197,9 +242,12 @@ pub struct MemoryStore {
     session_vectors: HashMap<String, (String, Vec<f32>)>,
     /// Optional audit sink: when set, every mutation (remember/forget/
     /// supersede/ingest) appends a JSONL event next to the store file
-    /// (`<store-dir>/audit/<tenant>.jsonl`). Auditing is process-wide
+    /// (`<store-dir>/audit/tenants/<tenant>.jsonl`). Auditing is process-wide
     /// opt-in via `REMEMBER_AUDIT=1` so existing deployments stay quiet.
     audit_sink: Option<AuditHook>,
+    tenant_id: String,
+    track_recall_access: bool,
+    used_hashing_fallback: bool,
 }
 
 /// Callback bundle the store calls after each successful mutation. Kept as
@@ -218,10 +266,13 @@ impl AuditHook {
     /// Build the default hook: an `Auditor` rooted at `root`.
     pub fn jsonl(root: PathBuf, tenant: String) -> Self {
         let auditor = std::sync::Arc::new(super::audit::Auditor::new(root));
+        let log_tenant = tenant.clone();
         Self {
             tenant,
             record: Box::new(move |tool, entry_id, change, extra| {
-                let _ = auditor.record(&tenant_snapshot(), tool, entry_id, change, extra);
+                if let Err(e) = auditor.record(&log_tenant, tool, entry_id, change, extra) {
+                    eprintln!("audit write failed for tenant '{log_tenant}': {e}");
+                }
             }),
         }
     }
@@ -287,31 +338,71 @@ pub fn drain_notification_queue(queue: &NotificationQueue) -> Vec<String> {
 /// Process-wide audit opt-in: `REMEMBER_AUDIT=1` (or any non-empty value
 /// other than 0) turns JSONL auditing on for every store this process
 /// loads. The log lives next to the store file: `<store-dir>/audit/`.
-fn default_audit_sink(store_path: &Path) -> Option<AuditHook> {
-    let enabled = std::env::var("REMEMBER_AUDIT")
+pub(crate) fn audit_enabled() -> bool {
+    std::env::var("REMEMBER_AUDIT")
         .map(|v| v != "0" && !v.is_empty())
-        .unwrap_or(false);
-    if !enabled {
+        .unwrap_or(false)
+}
+
+fn default_audit_sink(store_path: &Path) -> Option<AuditHook> {
+    if !audit_enabled() {
         return None;
     }
-    // <store-dir>/audit — matches Auditor's internal layout
-    // (<root>/audit/<tenant>.jsonl), so a reader built with the store dir
-    // as root sees the same files.
     let store_dir = store_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let auditor = std::sync::Arc::new(super::audit::Auditor::new(store_dir));
-    Some(AuditHook {
-        tenant: tenant_snapshot(),
-        record: Box::new(move |tool, entry_id, change, extra| {
-            let tenant = tenant_snapshot();
-            if let Err(e) = auditor.record(&tenant, tool, entry_id, change, extra) {
-                eprintln!("audit write failed for tenant '{tenant}': {e}");
-            }
-        }),
-    })
+    Some(AuditHook::jsonl(store_dir, tenant_snapshot()))
+}
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+fn ensure_sqlite_entry_column(
+    conn: &rusqlite::Connection,
+    name: &str,
+    column_type: &str,
+) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name = ?1)",
+        [name],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE entries ADD COLUMN {name} {column_type}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_json_store(path: &Path) -> Result<StoreFile> {
+    let raw = match read_shared(path) {
+        Ok(raw) => raw,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(StoreFile::default());
+        }
+        Err(e) => return Err(e),
+    };
+    if raw.trim().is_empty() {
+        return Err("memory store is empty; refusing to overwrite it".into());
+    }
+    Ok(serde_json::from_str(&raw)?)
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -351,11 +442,8 @@ fn open_shared_read(path: &Path) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
-/// Read a whole file through `open_shared_read`; missing files read as empty.
+/// Read a whole file through `open_shared_read`.
 fn read_shared(path: &Path) -> Result<String> {
-    if !path.exists() {
-        return Ok(String::new());
-    }
     let mut file = open_shared_read(path)?;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
@@ -1236,29 +1324,22 @@ impl MemoryStore {
             }
         }
         let lock = StoreLock::acquire(path)?;
-        let mut entries = Vec::new();
-        let mut loaded_session_vectors: HashMap<String, (String, Vec<f32>)> = HashMap::new();
-        if path.exists() {
-            let raw = read_shared(path)?;
-            if !raw.trim().is_empty() {
-                let file: StoreFile = serde_json::from_str(&raw)?;
-                entries = file.entries;
-                loaded_session_vectors = file.session_vectors;
-            }
-        }
-        let loaded_ids: HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+        let persisted = read_json_store(path)?;
         let mut store = Self {
             path: path.to_path_buf(),
-            entries,
+            entries: persisted.entries.clone(),
             agent_id: agent_id.to_string(),
             persistent: true,
             embedder: std::sync::Arc::new(HashingEmbedder),
             embedding_cache: HashMap::new(),
-            loaded_ids,
+            session_vectors: persisted.session_vectors.clone(),
+            persisted,
             conn: None,
             defer_save: false,
-            session_vectors: loaded_session_vectors,
             audit_sink: default_audit_sink(path),
+            tenant_id: tenant_snapshot(),
+            track_recall_access: true,
+            used_hashing_fallback: false,
         };
         store.prune_expired();
         lock.release()?;
@@ -1272,6 +1353,7 @@ impl MemoryStore {
                 fs::create_dir_all(parent)?;
             }
         }
+        let schema_lock = StoreLock::acquire(path)?;
         let conn = rusqlite::Connection::open(path)?;
         // WAL: concurrent readers with one writer, safe with the advisory
         // file lock held across load-modify-save.
@@ -1282,19 +1364,44 @@ impl MemoryStore {
                 tags TEXT, importance REAL, created_at INTEGER, updated_at INTEGER,
                 access_count INTEGER, ttl_seconds INTEGER, speaker TEXT,
                 occurred_at INTEGER, embedding BLOB, embedding_model TEXT,
-                valid_from INTEGER, valid_until INTEGER, superseded_by TEXT, metadata TEXT);
+                 valid_from INTEGER, valid_until INTEGER, superseded_by TEXT, metadata TEXT,
+                 superseded_at INTEGER);
              CREATE VIRTUAL TABLE IF NOT EXISTS entry_fts USING fts5(
                 entry_id UNINDEXED, content, speaker, tokenize='porter unicode61');
              CREATE TABLE IF NOT EXISTS session_vectors(
                 session_key TEXT NOT NULL, model TEXT NOT NULL, vector BLOB,
                 PRIMARY KEY(session_key, model));",
         )?;
-        // Migration for stores created before the metadata column existed.
-        let _ = conn.execute("ALTER TABLE entries ADD COLUMN metadata TEXT", []);
+        ensure_sqlite_entry_column(&conn, "metadata", "TEXT")?;
+        ensure_sqlite_entry_column(&conn, "superseded_at", "INTEGER")?;
+        schema_lock.release()?;
+        let persisted = Self::read_sqlite_snapshot(&conn)?;
+        let mut store = Self {
+            path: path.to_path_buf(),
+            entries: persisted.entries.clone(),
+            agent_id: agent_id.to_string(),
+            persistent: true,
+            embedder: std::sync::Arc::new(HashingEmbedder),
+            embedding_cache: HashMap::new(),
+            session_vectors: persisted.session_vectors.clone(),
+            persisted,
+            conn: Some(conn),
+            defer_save: false,
+            audit_sink: default_audit_sink(path),
+            tenant_id: tenant_snapshot(),
+            track_recall_access: true,
+            used_hashing_fallback: false,
+        };
+        store.prune_expired();
+        Ok(store)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn read_sqlite_snapshot(conn: &rusqlite::Connection) -> Result<StoreFile> {
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, kind, content, tags, importance, created_at, updated_at, \
              access_count, ttl_seconds, speaker, occurred_at, embedding, embedding_model, \
-             valid_from, valid_until, superseded_by, metadata FROM entries ORDER BY rowid",
+              valid_from, valid_until, superseded_by, metadata, superseded_at FROM entries ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             let kind_str: String = row.get(2)?;
@@ -1322,6 +1429,7 @@ impl MemoryStore {
                 valid_from: row.get(14)?,
                 valid_until: row.get(15)?,
                 superseded_by: row.get(16)?,
+                superseded_at: row.get(18)?,
                 metadata: row
                     .get::<_, Option<String>>(17)?
                     .and_then(|json| serde_json::from_str(&json).ok()),
@@ -1334,8 +1442,8 @@ impl MemoryStore {
         drop(stmt);
         let mut session_vectors: HashMap<String, (String, Vec<f32>)> = HashMap::new();
         {
-            let mut sv_stmt =
-                conn.prepare("SELECT session_key, model, vector FROM session_vectors")?;
+            let mut sv_stmt = conn
+                .prepare("SELECT session_key, model, vector FROM session_vectors ORDER BY rowid")?;
             let sv_rows = sv_stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1352,26 +1460,14 @@ impl MemoryStore {
                 session_vectors.insert(key, (model, vector));
             }
         }
-        let loaded_ids: HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
-        let mut store = Self {
-            path: path.to_path_buf(),
+        Ok(StoreFile {
             entries,
-            agent_id: agent_id.to_string(),
-            persistent: true,
-            embedder: std::sync::Arc::new(HashingEmbedder),
-            embedding_cache: HashMap::new(),
-            loaded_ids,
-            conn: Some(conn),
-            defer_save: false,
             session_vectors,
-            audit_sink: default_audit_sink(path),
-        };
-        store.prune_expired();
-        Ok(store)
+        })
     }
 
     #[cfg(feature = "sqlite")]
-    fn save_sqlite(&self) -> Result<()> {
+    fn save_sqlite(&self) -> Result<StoreFile> {
         let conn = self.conn.as_ref().expect("sqlite save without connection");
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         let write = |conn: &rusqlite::Connection,
@@ -1383,8 +1479,8 @@ impl MemoryStore {
             let mut upsert = conn.prepare(
                 "INSERT INTO entries(id, agent_id, kind, content, tags, importance, \
                  created_at, updated_at, access_count, ttl_seconds, speaker, occurred_at, \
-                 embedding, embedding_model, valid_from, valid_until, superseded_by, metadata) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18) \
+                  embedding, embedding_model, valid_from, valid_until, superseded_by, metadata, superseded_at) \
+                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19) \
                  ON CONFLICT(id) DO UPDATE SET \
                  agent_id=excluded.agent_id, kind=excluded.kind, content=excluded.content, \
                  tags=excluded.tags, importance=excluded.importance, created_at=excluded.created_at, \
@@ -1393,7 +1489,7 @@ impl MemoryStore {
                  occurred_at=excluded.occurred_at, embedding=excluded.embedding, \
                  embedding_model=excluded.embedding_model, valid_from=excluded.valid_from, \
                  valid_until=excluded.valid_until, superseded_by=excluded.superseded_by, \
-                 metadata=excluded.metadata",
+                  metadata=excluded.metadata, superseded_at=excluded.superseded_at",
             )?;
             let mut upsert_fts = conn.prepare(
                 // FTS5 virtual tables do not support UPSERT; delete-then-insert
@@ -1429,6 +1525,7 @@ impl MemoryStore {
                         .metadata
                         .as_ref()
                         .map(|m| serde_json::to_string(m).unwrap_or_default()),
+                    entry.superseded_at,
                 ])?;
                 upsert_fts.execute(rusqlite::params![entry.id])?;
                 insert_fts.execute(rusqlite::params![
@@ -1448,17 +1545,33 @@ impl MemoryStore {
             }
             Ok(())
         };
-        let result = (|| -> Result<()> {
-            write(conn, &self.entries, &self.session_vectors)?;
-            // Incremental save keeps rows it never saw, so deletions must be
-            // explicit: remove DB rows (and their FTS index) for ids this
-            // process loaded but no longer holds (forgotten/expired/pruned),
-            // exactly the rule the JSON read-merge-write path uses.
-            let held: HashSet<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
-            let gone: Vec<&String> = self
-                .loaded_ids
+        let result = (|| -> Result<StoreFile> {
+            let current = Self::read_sqlite_snapshot(conn)?;
+            let merged = self.merge_snapshot(&current)?;
+            let by_id: HashMap<_, _> = current.entries.iter().map(|e| (&e.id, e)).collect();
+            let changed = merged
+                .entries
                 .iter()
-                .filter(|id| !held.contains(id.as_str()))
+                .filter(|e| by_id.get(&e.id).copied() != Some(*e))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut changed_vectors = HashMap::new();
+            for (key, old) in &current.session_vectors {
+                if merged.session_vectors.get(key) != Some(old) {
+                    conn.execute("DELETE FROM session_vectors WHERE session_key = ?1", [key])?;
+                }
+            }
+            for (key, vector) in &merged.session_vectors {
+                if current.session_vectors.get(key) != Some(vector) {
+                    changed_vectors.insert(key.clone(), vector.clone());
+                }
+            }
+            write(conn, &changed, &changed_vectors)?;
+            let held: HashSet<_> = merged.entries.iter().map(|e| &e.id).collect();
+            let gone: Vec<_> = by_id
+                .keys()
+                .copied()
+                .filter(|id| !held.contains(id))
                 .collect();
             if !gone.is_empty() {
                 let mut delete = conn.prepare("DELETE FROM entries WHERE id = ?1")?;
@@ -1468,18 +1581,13 @@ impl MemoryStore {
                     delete_fts.execute(rusqlite::params![id])?;
                 }
             }
-            Ok(())
+            conn.execute_batch("COMMIT;")?;
+            Ok(merged)
         })();
-        match result {
-            Ok(()) => {
-                conn.execute_batch("COMMIT;")?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                Err(e)
-            }
+        if result.is_err() {
+            let _ = conn.execute_batch("ROLLBACK;");
         }
+        result
     }
 
     /// Top entry ids by SQLite FTS5 BM25 for the (already stemmed) query
@@ -1533,16 +1641,33 @@ impl MemoryStore {
             persistent: false,
             embedder: std::sync::Arc::new(HashingEmbedder),
             embedding_cache: HashMap::new(),
-            loaded_ids: HashSet::new(),
+            persisted: StoreFile::default(),
             conn: None,
             defer_save: false,
             session_vectors: HashMap::new(),
             audit_sink: None,
+            tenant_id: tenant_snapshot(),
+            track_recall_access: true,
+            used_hashing_fallback: false,
         }
     }
 
     pub fn set_embedder(&mut self, embedder: std::sync::Arc<dyn Embedder>) {
         self.embedder = embedder;
+    }
+
+    pub(crate) fn freeze_recall_access(&mut self) {
+        self.track_recall_access = false;
+    }
+
+    pub(crate) fn used_hashing_fallback(&self) -> bool {
+        self.used_hashing_fallback
+    }
+
+    pub(crate) fn set_audit_tenant(&mut self, root: &Path, tenant: &str, enabled: bool) {
+        self.tenant_id = tenant.to_string();
+        self.audit_sink =
+            enabled.then(|| AuditHook::jsonl(root.to_path_buf(), self.tenant_id.clone()));
     }
 
     pub fn embedder_name(&self) -> &str {
@@ -1557,7 +1682,7 @@ impl MemoryStore {
         cache: &mut HashMap<String, Vec<f32>>,
         embedder: &dyn Embedder,
         texts: &[String],
-    ) -> Vec<Vec<f32>> {
+    ) -> (Vec<Vec<f32>>, bool) {
         let prefix = format!("{}#", embedder.name());
         let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
         let mut missing: Vec<String> = Vec::new();
@@ -1571,13 +1696,13 @@ impl MemoryStore {
         }
         if !missing.is_empty() {
             let embedded = match embedder.embed(&missing) {
-                Ok(vectors) => vectors,
-                Err(e) => {
+                Ok(vectors) if vectors.len() == missing.len() => vectors,
+                _ => {
                     eprintln!(
-                        "embedder {} failed, falling back to hashing vectors: {e}",
+                        "embedder {} failed, using hashing for this recall",
                         embedder.name()
                     );
-                    missing.iter().map(|t| embed_text(t)).collect()
+                    return (texts.iter().map(|t| embed_text(t)).collect(), true);
                 }
             };
             for (text, vector) in missing.iter().zip(embedded.iter()) {
@@ -1591,7 +1716,13 @@ impl MemoryStore {
                 out[idx] = cache.get(&key).cloned();
             }
         }
-        out.into_iter().map(|v| v.unwrap_or_default()).collect()
+        let vectors: Vec<_> = out.into_iter().map(|v| v.unwrap_or_default()).collect();
+        let width = vectors.first().map_or(0, Vec::len);
+        if width == 0 || vectors.iter().any(|v| v.len() != width) {
+            cache.retain(|key, _| !key.starts_with(&prefix));
+            return (texts.iter().map(|t| embed_text(t)).collect(), true);
+        }
+        (vectors, false)
     }
 
     pub fn path(&self) -> &Path {
@@ -1606,91 +1737,133 @@ impl MemoryStore {
         self.entries.is_empty()
     }
 
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
         if !self.persistent || self.defer_save {
             return Ok(());
         }
         #[cfg(feature = "sqlite")]
-        if self.conn.is_some() {
-            return self.save_sqlite();
+        if let Some(conn) = self.conn.as_ref() {
+            return match self.save_sqlite() {
+                Ok(committed) => {
+                    self.adopt_snapshot(committed);
+                    Ok(())
+                }
+                Err(e) => {
+                    let current =
+                        Self::read_sqlite_snapshot(conn).unwrap_or_else(|_| self.persisted.clone());
+                    self.adopt_snapshot(current);
+                    Err(e)
+                }
+            };
         }
-        let lock = StoreLock::acquire(&self.path)?;
-        let result = self.save_locked();
-        lock.release()?;
+        let result = (|| {
+            let _lock = StoreLock::acquire(&self.path)?;
+            let current = read_json_store(&self.path)?;
+            let result = self.merge_snapshot(&current).and_then(|merged| {
+                if merged != current {
+                    atomic_write(&self.path, &serde_json::to_vec_pretty(&merged)?)?;
+                }
+                Ok(merged)
+            });
+            match result {
+                Ok(merged) => {
+                    self.adopt_snapshot(merged);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.adopt_snapshot(current);
+                    Err(e)
+                }
+            }
+        })();
+        if result.is_err() {
+            self.adopt_snapshot(self.persisted.clone());
+        }
         result
     }
 
-    /// Save body that assumes the store lock is already held. Re-reads the
-    /// on-disk file and merges: entries we hold (in-memory, authoritative for
-    /// this process's mutations) win by `updated_at`; entries added by another
-    /// process since our load are kept. This turns every save into
-    /// read-merge-write instead of blind overwrite. Deletions stay deletions:
-    /// entries that vanished from memory *and* were already on disk at our
-    /// load time are treated as forgotten by us and are not resurrected.
-    fn save_locked(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+    fn adopt_snapshot(&mut self, persisted: StoreFile) {
+        self.entries.clone_from(&persisted.entries);
+        self.session_vectors.clone_from(&persisted.session_vectors);
+        self.persisted = persisted;
+    }
+
+    fn merge_snapshot(&self, current: &StoreFile) -> Result<StoreFile> {
+        let base: HashMap<_, _> = self.persisted.entries.iter().map(|e| (&e.id, e)).collect();
+        let local: HashMap<_, _> = self.entries.iter().map(|e| (&e.id, e)).collect();
+        let disk: HashMap<_, _> = current.entries.iter().map(|e| (&e.id, e)).collect();
+        let mut upserts = HashMap::new();
+        let mut deletes = HashSet::new();
+        for (id, entry) in &local {
+            let old = base.get(id).copied();
+            let latest = disk.get(id).copied();
+            if old == Some(*entry) || latest == Some(*entry) {
+                continue;
             }
-        }
-        // Merge in foreign entries written by another process since load.
-        // Foreign = on disk now, absent in memory now, and NOT present at
-        // load time (those are this process's own deletions).
-        let mut merged: Vec<MemoryEntry> = self.entries.clone();
-        let known_at_load: HashSet<String> = self.loaded_ids.iter().cloned().collect();
-        let held: HashSet<String> = merged.iter().map(|e| e.id.clone()).collect();
-        if self.path.exists() {
-            let raw = match open_shared_read(&self.path) {
-                Ok(mut file) => {
-                    let mut text = String::new();
-                    let _ = file.read_to_string(&mut text);
-                    text
+            if old != latest {
+                if old.is_some_and(|old| same_entry_payload(entry, old)) {
+                    continue; // Recall statistics or cached vectors must not overwrite a newer record.
                 }
-                Err(_) => String::new(),
-            };
-            if !raw.trim().is_empty() {
-                if let Ok(file) = serde_json::from_str::<StoreFile>(&raw) {
-                    for entry in file.entries {
-                        if held.contains(&entry.id) {
-                            // We hold this id in memory; ours wins.
-                            continue;
-                        }
-                        if known_at_load.contains(&entry.id) {
-                            // We loaded it but it is no longer in memory:
-                            // this process deleted or expired it.
-                            continue;
-                        }
-                        // On disk, not held, never loaded: written by another
-                        // process after our load. Keep it.
-                        merged.push(entry);
+                if !matches!((old, latest), (Some(a), Some(b)) if same_entry_payload(a, b)) {
+                    return Err(format!("memory '{id}' changed on disk; retry the mutation").into());
+                }
+            }
+            upserts.insert(*id, *entry);
+        }
+        for (id, old) in &base {
+            if !local.contains_key(id) {
+                if let Some(latest) = disk.get(id) {
+                    if !same_entry_payload(old, latest) {
+                        return Err(
+                            format!("memory '{id}' changed on disk; retry the deletion").into()
+                        );
                     }
+                    deletes.insert(*id);
                 }
             }
         }
-        let file = StoreFile {
-            entries: merged,
-            session_vectors: self.session_vectors.clone(),
-        };
-        let tmp = self.path.with_extension("json.tmp");
+        let mut entries: Vec<_> = current
+            .entries
+            .iter()
+            .filter(|e| !deletes.contains(&e.id))
+            .map(|e| upserts.remove(&e.id).unwrap_or(e).clone())
+            .collect();
+        entries.extend(
+            self.entries
+                .iter()
+                .filter_map(|e| upserts.remove(&e.id).cloned()),
+        );
+        let mut session_vectors = current.session_vectors.clone();
+        for key in self
+            .persisted
+            .session_vectors
+            .keys()
+            .chain(self.session_vectors.keys())
         {
-            let mut handle = fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp)?;
-            handle.write_all(serde_json::to_string_pretty(&file)?.as_bytes())?;
-            handle.sync_all().ok();
+            let old = self.persisted.session_vectors.get(key);
+            let local = self.session_vectors.get(key);
+            let latest = current.session_vectors.get(key);
+            if old == local || latest == local {
+                continue;
+            }
+            if latest != old {
+                return Err(
+                    format!("session vector '{key}' changed on disk; retry the mutation").into(),
+                );
+            }
+            match local {
+                Some(value) => {
+                    session_vectors.insert(key.clone(), value.clone());
+                }
+                None => {
+                    session_vectors.remove(key);
+                }
+            }
         }
-        fs::rename(&tmp, &self.path).or_else(|_| {
-            // Windows cannot always rename over an existing file; fall back to truncating.
-            let mut handle = fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&self.path)?;
-            handle.write_all(serde_json::to_string_pretty(&file)?.as_bytes())
-        })?;
-        Ok(())
+        Ok(StoreFile {
+            entries,
+            session_vectors,
+        })
     }
 
     fn prune_expired(&mut self) {
@@ -1709,11 +1882,11 @@ impl MemoryStore {
         change: Option<&str>,
         extra: Option<serde_json::Value>,
     ) {
-        if let (Some(hook), Some(id), Some(change)) = (&self.audit_sink, entry_id, change) {
-            (hook.record)(tool, Some(id), Some(change), extra);
+        if let Some(hook) = &self.audit_sink {
+            (hook.record)(tool, entry_id, change, extra);
         }
         if let (Some(id), Some(change)) = (entry_id, change) {
-            enqueue_notification(&tenant_snapshot(), id, change);
+            enqueue_notification(&self.tenant_id, id, change);
         }
     }
 
@@ -1751,13 +1924,13 @@ impl MemoryStore {
             speaker,
             occurred_at,
             true,
+            true,
         )
     }
 
-    /// Like `remember_at`, but skips cosine dedup (ingestion already dedups
-    /// by exact key and must not double-embed every turn).
+    /// Like `remember_at`, but always inserts a distinct entry.
     #[allow(clippy::too_many_arguments)]
-    fn remember_no_dedup(
+    pub fn remember_no_dedup(
         &mut self,
         content: &str,
         kind: MemoryKind,
@@ -1776,6 +1949,7 @@ impl MemoryStore {
             speaker,
             occurred_at,
             false,
+            true,
         )
     }
 
@@ -1790,6 +1964,7 @@ impl MemoryStore {
         speaker: Option<String>,
         occurred_at: Option<i64>,
         cosine_dedup: bool,
+        emit_audit: bool,
     ) -> Result<MemoryEntry> {
         let content = content.trim();
         if content.is_empty() {
@@ -1887,6 +2062,7 @@ impl MemoryStore {
             valid_from: None,
             valid_until: None,
             superseded_by: None,
+            superseded_at: None,
             metadata: None,
         };
         // Embed at write time by default (REMEMBER_EMBED_AT_INGEST=0 to
@@ -1906,13 +2082,73 @@ impl MemoryStore {
         }
         self.entries.push(entry.clone());
         self.save()?;
+        if emit_audit {
+            self.audit_add(&entry);
+        }
+        Ok(entry)
+    }
+
+    fn audit_add(&self, entry: &MemoryEntry) {
         self.audit(
             "add",
             Some(&entry.id),
             Some("created"),
             Some(serde_json::json!({"content": entry.content, "kind": entry.kind.as_str()})),
         );
-        Ok(entry)
+    }
+
+    pub(crate) fn commit_consolidation(
+        &mut self,
+        fact: &str,
+        tags: Vec<String>,
+        importance: f64,
+        occurred_at: Option<i64>,
+        sources: &[String],
+    ) -> Result<MemoryEntry> {
+        let indices: Vec<_> = sources
+            .iter()
+            .map(|id| {
+                self.entries
+                    .iter()
+                    .position(|entry| entry.id == *id && entry.superseded_by.is_none())
+                    .ok_or_else(|| format!("consolidation source '{id}' is no longer active"))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let was_deferring = self.defer_save;
+        self.defer_save = true;
+        let fact = self.remember_inner(
+            fact,
+            MemoryKind::Semantic,
+            tags,
+            importance,
+            None,
+            None,
+            occurred_at,
+            false,
+            false,
+        );
+        self.defer_save = was_deferring;
+        let mut fact = fact?;
+        let boundary = now_unix();
+        fact.valid_from = Some(boundary);
+        self.entries.last_mut().expect("inserted fact").valid_from = Some(boundary);
+        for idx in indices {
+            let source = &mut self.entries[idx];
+            source.valid_until = Some(boundary);
+            source.superseded_by = Some(fact.id.clone());
+            source.superseded_at = Some(boundary);
+        }
+        self.save()?;
+        self.audit_add(&fact);
+        for id in sources {
+            self.audit(
+                "supersede",
+                Some(id),
+                Some("superseded"),
+                Some(serde_json::json!({"old_id": id, "new_id": fact.id})),
+            );
+        }
+        Ok(fact)
     }
 
     /// Store or update one entry under a caller-chosen deterministic id.
@@ -1994,6 +2230,10 @@ impl MemoryStore {
             existing.speaker = speaker;
             existing.occurred_at = Some(now);
             existing.updated_at = now;
+            existing.valid_from = None;
+            existing.valid_until = None;
+            existing.superseded_by = None;
+            existing.superseded_at = None;
             existing.embedding = None;
             existing.embedding_model = None;
             if let Some(agent) = agent.map(str::trim).filter(|a| !a.is_empty()) {
@@ -2042,6 +2282,7 @@ impl MemoryStore {
             valid_from: None,
             valid_until: None,
             superseded_by: None,
+            superseded_at: None,
             metadata,
         };
         if embed_at_write {
@@ -2429,33 +2670,25 @@ impl MemoryStore {
         }
         let mut merged_any = false;
 
+        let mut sessions = Vec::new();
+        let mut idx = 0;
+        while idx < units.len() {
+            let mut end = idx + 1;
+            while end < units.len() && same_turn_session(&units[idx], &units[end]) {
+                end += 1;
+            }
+            sessions.push(&units[idx..end]);
+            idx = end;
+        }
         if config.window == 0 && !config.with_dates {
             // Plain per-turn ingestion, but contiguous same-occurrence turns
             // still get a shared `session:<n>` tag so downstream session
             // features (fusion, embed-sessions, consolidation) can group them.
             let mut stored = Vec::with_capacity(units.len());
-            let mut session_no = 0usize;
-            // Assign tags: a session = maximal run of equal occurrence times
-            // with more than one turn in it.
             let mut tags_by_unit: Vec<Option<String>> = Vec::with_capacity(units.len());
-            {
-                let mut idx = 0usize;
-                while idx < units.len() {
-                    let when = units[idx].occurred_at.unwrap_or(0);
-                    let mut end = idx + 1;
-                    while end < units.len() && units[end].occurred_at.unwrap_or(0) == when {
-                        end += 1;
-                    }
-                    let run = end - idx;
-                    let tag = (run > 1).then(|| format!("session:{}", session_no + 1));
-                    if run > 1 {
-                        session_no += 1;
-                    }
-                    for _ in idx..end {
-                        tags_by_unit.push(tag.clone());
-                    }
-                    idx = end;
-                }
+            for session in &sessions {
+                let tag = inferred_turn_session(session);
+                tags_by_unit.extend(std::iter::repeat_n(tag, session.len()));
             }
             for (unit_no, unit) in units.iter().enumerate() {
                 let before_len = self.entries.len();
@@ -2492,31 +2725,9 @@ impl MemoryStore {
             return Ok(stored);
         }
 
-        // Split into contiguous same-session runs (same occurrence time).
-        let mut sessions: Vec<Vec<&Turn>> = Vec::new();
-        let mut current: Vec<&Turn> = Vec::new();
-        for unit in &units {
-            let session_break = match (current.last(), unit.occurred_at) {
-                (Some(previous), Some(when)) => previous.occurred_at != Some(when),
-                _ => false,
-            };
-            if session_break && !current.is_empty() {
-                sessions.push(std::mem::take(&mut current));
-            }
-            current.push(unit);
-        }
-        if !current.is_empty() {
-            sessions.push(current);
-        }
-
         let mut stored = Vec::with_capacity(units.len());
-        for (session_idx, session) in sessions.iter().enumerate() {
-            // Turns sharing an occurrence time form one session; every entry
-            // in the session gets a `session:<n>` tag so session fusion,
-            // session-mean boost, embed-sessions, and session-scoped
-            // consolidation can group them. Only emitted when the session
-            // holds more than one turn (singletons stay untagged).
-            let session_tag = (session.len() > 1).then(|| format!("session:{}", session_idx + 1));
+        for session in sessions {
+            let session_tag = inferred_turn_session(session);
             for (idx, unit) in session.iter().enumerate() {
                 let start = idx.saturating_sub(config.window);
                 let end = (idx + config.window + 1).min(session.len());
@@ -2661,7 +2872,7 @@ impl MemoryStore {
     /// One dispatch of the scoped recall family: metadata filter, agent
     /// scope, or plain. Used by the multi-hop merge so every hop honours
     /// the same scope as the caller asked for.
-    fn recall_scoped(
+    pub(crate) fn recall_scoped(
         &mut self,
         query: &str,
         kind: Option<MemoryKind>,
@@ -2670,13 +2881,18 @@ impl MemoryStore {
         metadata_filter: &serde_json::Map<String, serde_json::Value>,
         agent: &str,
     ) -> Vec<ScoredEntry> {
-        if !metadata_filter.is_empty() {
-            self.recall_filtered(query, kind, limit, cfg, metadata_filter)
-        } else if !agent.trim().is_empty() {
-            self.recall_agent(query, kind, limit, cfg, agent)
-        } else {
-            self.recall_with(query, kind, limit, cfg)
-        }
+        let agent = agent.trim();
+        self.recall_matching(
+            query,
+            kind,
+            limit,
+            cfg,
+            |entry| {
+                (agent.is_empty() || entry.agent_id == agent)
+                    && Self::matches_metadata(entry, metadata_filter)
+            },
+            agent.is_empty() && metadata_filter.is_empty(),
+        )
     }
 
     /// Hybrid recall: BM25 over content, tag-token bonus and cosine similarity,
@@ -2688,6 +2904,18 @@ impl MemoryStore {
         kind: Option<MemoryKind>,
         limit: usize,
         cfg: &RetrievalConfig,
+    ) -> Vec<ScoredEntry> {
+        self.recall_matching(query, kind, limit, cfg, |_| true, true)
+    }
+
+    fn recall_matching(
+        &mut self,
+        query: &str,
+        kind: Option<MemoryKind>,
+        limit: usize,
+        cfg: &RetrievalConfig,
+        allowed: impl Fn(&MemoryEntry) -> bool,
+        use_global_fts: bool,
     ) -> Vec<ScoredEntry> {
         self.prune_expired();
         let now = now_unix();
@@ -2721,7 +2949,7 @@ impl MemoryStore {
         let mut candidates: Vec<&MemoryEntry> = self
             .entries
             .iter()
-            .filter(|e| kind.is_none_or(|k| e.kind == k))
+            .filter(|e| kind.is_none_or(|k| e.kind == k) && allowed(e))
             .collect();
         if cfg.hide_superseded {
             let as_of = cfg.as_of.unwrap_or(now);
@@ -2730,7 +2958,7 @@ impl MemoryStore {
                     && e.valid_from.is_none_or(|from| from <= as_of)
             });
         }
-        if cfg.fts_prefilter {
+        if cfg.fts_prefilter && use_global_fts {
             if let Some(ids) = self.fts_candidate_ids(&query_tokens, 200) {
                 candidates.retain(|e| ids.contains(&e.id));
             }
@@ -2779,11 +3007,12 @@ impl MemoryStore {
                 }
             }
         }
-        let embeddings = Self::embed_cached(
+        let (embeddings, hashing_fallback) = Self::embed_cached(
             &mut self.embedding_cache,
             self.embedder.as_ref(),
             &all_texts,
         );
+        self.used_hashing_fallback |= hashing_fallback;
         let query_embedding = embeddings.first().cloned().unwrap_or_default();
 
         let mut bm25_scores = vec![0.0f64; candidates.len()];
@@ -2874,35 +3103,36 @@ impl MemoryStore {
                             .unwrap_or_else(|| entry.id.clone())
                     })
                     .collect();
-                let stored_sess_cos: Option<Vec<f64>> = if cfg.fusion == Fusion::SessionMean {
-                    let model = self.embedder.name();
-                    let mut uniq: Vec<&str> = Vec::new();
-                    for key in &session_keys {
-                        if !uniq.contains(&key.as_str()) {
-                            uniq.push(key.as_str());
-                        }
-                    }
-                    let mut vals = Vec::with_capacity(uniq.len());
-                    let mut all = true;
-                    for key in &uniq {
-                        match self.session_vectors.get(*key) {
-                            Some((stored_model, vector)) if stored_model == model => {
-                                vals.push(cosine(&query_embedding, vector));
-                            }
-                            _ => {
-                                all = false;
-                                break;
+                let stored_sess_cos: Option<Vec<f64>> =
+                    if cfg.fusion == Fusion::SessionMean && !hashing_fallback {
+                        let model = self.embedder.name();
+                        let mut uniq: Vec<&str> = Vec::new();
+                        for key in &session_keys {
+                            if !uniq.contains(&key.as_str()) {
+                                uniq.push(key.as_str());
                             }
                         }
-                    }
-                    if all {
-                        Some(vals)
+                        let mut vals = Vec::with_capacity(uniq.len());
+                        let mut all = true;
+                        for key in &uniq {
+                            match self.session_vectors.get(*key) {
+                                Some((stored_model, vector)) if stored_model == model => {
+                                    vals.push(cosine(&query_embedding, vector));
+                                }
+                                _ => {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all {
+                            Some(vals)
+                        } else {
+                            None
+                        }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
+                    };
                 // Session-text BM25: document frequencies over joined
                 // session documents instead of per-entry documents.
                 let sess_bm25_override: Option<Vec<f64>> = if cfg.session_bm25_text {
@@ -3146,7 +3376,7 @@ impl MemoryStore {
             .filter(|(entry, _)| entry.embedding_model.as_deref() != Some(embedder_name.as_str()))
             .map(|(entry, vector)| (entry.id.clone(), vector.clone()))
             .collect();
-        if !fresh.is_empty() {
+        if !hashing_fallback && !fresh.is_empty() {
             for entry in &mut self.entries {
                 if let Some(vector) = fresh.get(&entry.id) {
                     entry.embedding = Some(vector.clone());
@@ -3155,11 +3385,13 @@ impl MemoryStore {
             }
         }
 
-        let hit_ids: HashSet<String> = scored.iter().map(|s| s.entry.id.clone()).collect();
-        for entry in &mut self.entries {
-            if hit_ids.contains(&entry.id) {
-                entry.access_count += 1;
-                entry.updated_at = now_unix();
+        if self.track_recall_access {
+            let hit_ids: HashSet<_> = scored.iter().map(|s| &s.entry.id).collect();
+            for entry in &mut self.entries {
+                if hit_ids.contains(&entry.id) {
+                    entry.access_count += 1;
+                    entry.updated_at = now;
+                }
             }
         }
         scored
@@ -3211,22 +3443,7 @@ impl MemoryStore {
         cfg: &RetrievalConfig,
         metadata_filter: &serde_json::Map<String, serde_json::Value>,
     ) -> Vec<ScoredEntry> {
-        if metadata_filter.is_empty() {
-            return self.recall_with(query, kind, limit, cfg);
-        }
-        // Stage the filter by temporarily removing non-matching entries from
-        // consideration: recall_with iterates self.entries, so a borrowed
-        // snapshot would fight the borrow checker. Simplest correct path:
-        // score all entries, then drop non-matching hits before truncation.
-        let wide_limit = self.entries.len().max(1);
-        let hits = self.recall_with(query, kind, wide_limit, cfg);
-        let matching: Vec<ScoredEntry> = hits
-            .into_iter()
-            .filter(|hit| Self::matches_metadata(&hit.entry, metadata_filter))
-            .collect();
-        let mut scored = matching;
-        scored.truncate(limit.max(1));
-        scored
+        self.recall_scoped(query, kind, limit, cfg, metadata_filter, "")
     }
 
     /// Recall scoped to one agent id (`agent_id` field, the native column
@@ -3239,17 +3456,7 @@ impl MemoryStore {
         cfg: &RetrievalConfig,
         agent: &str,
     ) -> Vec<ScoredEntry> {
-        if agent.trim().is_empty() {
-            return self.recall_with(query, kind, limit, cfg);
-        }
-        let wide_limit = self.entries.len().max(1);
-        let hits = self.recall_with(query, kind, wide_limit, cfg);
-        let mut scored: Vec<ScoredEntry> = hits
-            .into_iter()
-            .filter(|hit| hit.entry.agent_id == agent.trim())
-            .collect();
-        scored.truncate(limit.max(1));
-        scored
+        self.recall_scoped(query, kind, limit, cfg, &serde_json::Map::new(), agent)
     }
 
     /// Metadata-filtered recency list (subset match on metadata).
@@ -3318,6 +3525,15 @@ impl MemoryStore {
     /// when the new one begins (its occurrence time). Nothing is deleted, so
     /// point-in-time recall (`as_of`) can still see historical state.
     pub fn supersede(&mut self, old_id: &str, new_id: &str) -> Result<bool> {
+        self.supersede_effective(old_id, new_id, None)
+    }
+
+    pub(crate) fn supersede_effective(
+        &mut self,
+        old_id: &str,
+        new_id: &str,
+        effective: Option<i64>,
+    ) -> Result<bool> {
         if old_id == new_id {
             return Err("an entry cannot supersede itself".into());
         }
@@ -3329,9 +3545,13 @@ impl MemoryStore {
         let Some(old_idx) = self.entries.iter().position(|e| e.id == old_id) else {
             return Ok(false);
         };
-        let boundary = self.entries[new_idx].occurred_at.unwrap_or_else(now_unix);
+        let now = now_unix();
+        let boundary = effective
+            .or(self.entries[new_idx].occurred_at)
+            .unwrap_or(now);
         self.entries[old_idx].valid_until = Some(boundary);
         self.entries[old_idx].superseded_by = Some(new_id.to_string());
+        self.entries[old_idx].superseded_at = Some(now);
         if self.entries[new_idx].valid_from.is_none() {
             self.entries[new_idx].valid_from = Some(boundary);
         }
@@ -3361,7 +3581,7 @@ impl MemoryStore {
     /// backdate a superseded entry without sleeping for days.
     pub fn backdate_superseded(&mut self, id: &str, valid_until: i64) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            entry.valid_until = Some(valid_until);
+            entry.superseded_at = Some(valid_until);
         }
     }
 
@@ -3921,6 +4141,63 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.content == "from process B"));
+    }
+
+    #[test]
+    fn persistent_deletes_survive_reopening_on_each_backend() {
+        for ext in if cfg!(feature = "sqlite") {
+            &["json", "db"][..]
+        } else {
+            &["json"][..]
+        } {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join(format!("mem.{ext}"));
+            let mut live = MemoryStore::load(&path, "agent").unwrap();
+            let insert = |store: &mut MemoryStore, id: &str, content: &str| {
+                store.remember_with_id(id, content, MemoryKind::Episodic, vec![], 0.5, None, None)
+            };
+            insert(&mut live, "alpha", "first record").unwrap();
+            assert!(live.forget("alpha").unwrap());
+            assert!(
+                MemoryStore::load(&path, "agent").unwrap().is_empty(),
+                "{ext}"
+            );
+            insert(&mut live, "beta", "second record").unwrap();
+            assert_eq!(live.clear().unwrap(), 1);
+            assert!(
+                MemoryStore::load(&path, "agent").unwrap().is_empty(),
+                "{ext}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_stores_keep_other_changes_and_reject_conflicts() {
+        for ext in if cfg!(feature = "sqlite") {
+            &["json", "db"][..]
+        } else {
+            &["json"][..]
+        } {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join(format!("mem.{ext}"));
+            let insert = |store: &mut MemoryStore, id: &str, content: &str| {
+                store.remember_with_id(id, content, MemoryKind::Episodic, vec![], 0.5, None, None)
+            };
+            let mut first = MemoryStore::load(&path, "agent").unwrap();
+            insert(&mut first, "shared", "original").unwrap();
+            let mut stale = MemoryStore::load(&path, "agent").unwrap();
+            insert(&mut first, "shared", "new version").unwrap();
+            assert!(
+                insert(&mut stale, "shared", "conflicting version").is_err(),
+                "{ext}"
+            );
+            assert_eq!(stale.get("shared").unwrap().content, "new version");
+            assert!(first.forget("shared").unwrap());
+            insert(&mut stale, "separate", "separate memory").unwrap();
+            let reopened = MemoryStore::load(&path, "agent").unwrap();
+            assert!(reopened.get("shared").is_none(), "{ext}");
+            assert!(reopened.get("separate").is_some(), "{ext}");
+        }
     }
 
     #[test]

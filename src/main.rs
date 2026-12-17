@@ -675,7 +675,7 @@ fn run() -> Result<()> {
                 }
             }
             let entry = if flags.iter().any(|(n, _)| n == "no-dedup") {
-                store.remember_at(
+                store.remember_no_dedup(
                     &positional.join(" "),
                     kind,
                     tags,

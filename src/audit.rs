@@ -1,6 +1,6 @@
 //! Append-only audit log per tenant: every mutation dispatched through the
 //! MCP server (or explicitly via the library) is recorded as one JSON line
-//! under `<tenants-root>/audit/<tenant>.jsonl`:
+//! under `<tenants-root>/audit/tenants/<tenant>.jsonl`:
 //!
 //! ```json
 //! {"ts":1773600000,"seq":1,"tool":"remember_add","tenant":"alice","entry_id":"m_...","change":"created","args":{...}}
@@ -18,9 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type Result<T> = crate::memory::Result<T>;
 
@@ -46,11 +45,12 @@ pub struct AuditEvent {
     pub extra: Option<serde_json::Value>,
 }
 
-fn audit_dir(root: &Path) -> PathBuf {
-    root.join("audit")
+pub(crate) fn audit_dir(root: &Path) -> PathBuf {
+    // Legacy logs in audit/ may contain other tenants' data or credentials.
+    root.join("audit").join("tenants")
 }
 
-fn audit_path(root: &Path, tenant: &str) -> Result<PathBuf> {
+pub(crate) fn tenant_log_path(root: &Path, tenant: &str) -> Result<PathBuf> {
     crate::tenant::validate_tenant_id(tenant)?;
     Ok(audit_dir(root).join(format!("{}.jsonl", tenant)))
 }
@@ -62,37 +62,51 @@ pub(crate) static AUDIT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 
 /// Highest `seq` in an audit log, or 0 when the file is missing/empty.
 fn last_seq(path: &Path) -> Result<u64> {
-    if !path.exists() {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut start = file.metadata()?.len();
+    let mut chunks = Vec::new();
+    let mut saw_content = false;
+    while start != 0 {
+        let len = start.min(4096);
+        start -= len;
+        file.seek(SeekFrom::Start(start))?;
+        let mut chunk = vec![0; len as usize];
+        file.read_exact(&mut chunk)?;
+        let mut boundary = None;
+        for (idx, &byte) in chunk.iter().enumerate().rev() {
+            if saw_content && byte == b'\n' {
+                boundary = Some(idx + 1);
+                break;
+            }
+            saw_content |= !byte.is_ascii_whitespace();
+        }
+        if let Some(boundary) = boundary {
+            chunk.drain(..boundary);
+        }
+        chunks.push(chunk);
+        if boundary.is_some() {
+            break;
+        }
+    }
+    if !saw_content {
         return Ok(0);
     }
-    let raw = fs::read_to_string(path)?;
-    let mut last = 0u64;
-    for line in raw.lines().rev() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
-            last = event.seq;
-        }
-        break; // only the final line matters
-    }
-    Ok(last)
+    let tail: Vec<u8> = chunks.into_iter().rev().flatten().collect();
+    Ok(serde_json::from_slice::<AuditEvent>(&tail)?.seq)
 }
 
-/// Per-process audit writer: sequence numbers continue from the on-disk
-/// last line, then increment in memory. A global atomic makes concurrent
-/// writers (server threads) safe per tenant.
+/// Append-only audit writer. The file lock covers sequence assignment and append.
 pub struct Auditor {
     root: PathBuf,
-    seqs: std::sync::Mutex<std::collections::HashMap<String, (u64, AtomicU64)>>,
 }
 
 impl Auditor {
     pub fn new(root: PathBuf) -> Self {
-        Self {
-            root,
-            seqs: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }
+        Self { root }
     }
 
     /// Append one event; returns the sequence number assigned. The audit
@@ -107,23 +121,14 @@ impl Auditor {
         change: Option<&str>,
         extra: Option<serde_json::Value>,
     ) -> Result<u64> {
-        let path = audit_path(&self.root, tenant)?;
+        let path = tenant_log_path(&self.root, tenant)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        // Init or fetch the per-tenant counter, keeping the map lock for
-        // the whole update so concurrent writers cannot interleave.
-        let seq = {
-            let mut seqs = self
-                .seqs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = seqs.entry(tenant.to_string()).or_insert_with(|| {
-                let last = last_seq(&path).unwrap_or(0);
-                (last, AtomicU64::new(last))
-            });
-            entry.1.fetch_add(1, Ordering::Relaxed) + 1
-        };
+        let _lock = crate::memory::StoreLock::acquire(&path)?;
+        let seq = last_seq(&path)?
+            .checked_add(1)
+            .ok_or("audit sequence overflow")?;
         let event = AuditEvent {
             ts: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -151,7 +156,7 @@ impl Auditor {
     /// skipped (logged audit writes are append-only and crash-safe, but a
     /// manual edit may leave garbage).
     pub fn read(&self, tenant: &str) -> Result<Vec<AuditEvent>> {
-        let path = audit_path(&self.root, tenant)?;
+        let path = tenant_log_path(&self.root, tenant)?;
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -179,7 +184,7 @@ pub fn replay(store: &mut crate::memory::MemoryStore, events: &[AuditEvent]) -> 
     let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for event in events {
         match (event.tool.as_str(), event.change.as_deref()) {
-            ("remember_add", _) | ("cli:add", Some("created")) => {
+            ("remember_add" | "add", _) | ("cli:add", Some("created")) => {
                 // Content lives in extra.content at record time.
                 let content = event
                     .extra
@@ -202,7 +207,7 @@ pub fn replay(store: &mut crate::memory::MemoryStore, events: &[AuditEvent]) -> 
                 }
                 applied += 1;
             }
-            ("remember_supersede", _) => {
+            ("remember_supersede" | "supersede", _) => {
                 let old = event
                     .extra
                     .as_ref()
@@ -229,7 +234,7 @@ pub fn replay(store: &mut crate::memory::MemoryStore, events: &[AuditEvent]) -> 
                     applied += 1;
                 }
             }
-            ("remember_forget", _) => {
+            ("remember_forget" | "forget", _) => {
                 let Some(recorded) = event.entry_id.as_deref() else {
                     continue;
                 };

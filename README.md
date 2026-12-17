@@ -246,6 +246,8 @@ Dua langkah dalam satu pass:
 1. **Konsolidasi** — sama dengan `consolidate` (klaster → fakta → supersede).
 2. **Prune** — hard-delete entry yang sudah di-supersede lebih dari
    `--prune-after-days` lalu (default 30; `never` = tanpa hard-delete).
+   Retensi dihitung dari waktu supersede, bukan tanggal kejadian.
+   Entry lama tanpa catatan waktu supersede tidak dipangkas otomatis.
    Riwayat bi-temporal terjaga di jendela itu; recall titik-waktu tetap
    benar untuk jendela yang dipertahankan.
 
@@ -299,8 +301,8 @@ nomor urut yang berlanjut lintas restart. Aktifkan dengan env
 
 - **CLI / Rune script / stdio MCP / library** — audit di-hook di level
   `MemoryStore` itu sendiri, jadi setiap `add`/`forget`/`supersede`/`ingest`
-  dari siapa pun tercatat ke `<store-dir>/audit/<tenant>.jsonl`.
-- **MCP HTTP** — dispatcher juga merekam ke `audit/<tenant>.jsonl` di
+  tercatat ke `<store-dir>/audit/tenants/<tenant>.jsonl`.
+- **MCP HTTP** — dispatcher juga merekam ringkasan ke log yang sama di
   tenants-root (termasuk `consolidate`/`reflect`, yang di level store tidak
   terlihat sebagai satu event).
 
@@ -311,9 +313,11 @@ nomor urut yang berlanjut lintas restart. Aktifkan dengan env
 Kegagalan penulisan audit tidak memblokir mutasi (store sudah tersimpan) —
 hanya dicatat ke stderr.
 
-Log ini juga bisa **direplay**: `remember::audit::replay` membangun ulang
-store dari log (id lama dipetakan ke id replay), berguna untuk disaster
-recovery dan verifikasi bahwa log adalah superset dari semua mutasi store.
+`remember::audit::replay` bisa memutar ulang operasi yang didukung, seperti
+add, forget, dan supersede. Audit log bukan pengganti backup store lengkap.
+Log versi lama langsung di bawah `audit/` tidak dibaca oleh MCP. Jangan
+memindahkannya ke `audit/tenants/` tanpa memverifikasi isi dan pemiliknya:
+versi lama bisa mencampur data tenant atau menyimpan kredensial.
 
 **Baca via MCP**: tool `remember_audit` mengembalikan event log satu tenant
 dari kedua transport (stdio dan HTTP) — argumen `tenant`, `limit` (tail N
@@ -362,21 +366,18 @@ digenerate panjangnya 64 karakter hex. Token ini menggating MCP HTTP
 `max_entries` di `tokens.json` bisa ditambah manual untuk kuota tulis.
 
 Setiap perubahan token tercatat di **audit log khusus token**:
-`<tenants-root>/audit/auth.jsonl` — append-only, seq berlanjut lintas
+`<tenants-root>/admin-audit/auth.jsonl` — append-only, seq berlanjut lintas
 restart, satu baris per grant/revoke/rotate dengan `actor: "cli"`:
 
 ```json
-{"ts":1797328590,"seq":1,"action":"grant","token":"ops-token","tenants":["alice","work"],"actor":"cli"}
-{"ts":1797328590,"seq":2,"action":"rotate","token":"ops-token","new_token":"ff8ac9…","tenants":["alice","work"],"actor":"cli"}
-{"ts":1797328614,"seq":3,"action":"revoke","token":"ff8ac9…","tenants":[],"actor":"cli"}
+{"ts":1797328590,"seq":1,"action":"grant","tenants":["alice","work"],"actor":"cli"}
+{"ts":1797328590,"seq":2,"action":"rotate","tenants":["alice","work"],"actor":"cli"}
+{"ts":1797328614,"seq":3,"action":"revoke","tenants":[],"actor":"cli"}
 ```
 
-Catatan keamanan: event `rotate` mencantumkan `new_token` (kredensial baru
-yang baru saja diterima operator), jadi log ini memuat satu live secret —
-perlakukan file `audit/auth.jsonl` setara dengan `tokens.json` saat
-membagikannya. Event `subscribe`/`unsubscribe` (client id + tenant,
-`actor: "mcp"`) juga masuk ke log yang sama saat klien persisten
-mengubah subscription-nya lewat HTTP dispatcher.
+Log baru tidak menyimpan bearer token. Batasi akses ke `audit/auth.jsonl`
+versi lama dan rotasi token yang mungkin sudah terbaca. Event
+`subscribe`/`unsubscribe` menyimpan label klien dan tenant di log admin.
 
 ## Multi-tenant
 
@@ -489,8 +490,14 @@ memetakan token ke tenant yang boleh diakses, plus kuota tulis per tenant:
   jumlah entry tenant sudah mencapai batas; recall/list tetap bebas.
 - Tenant yang di-address diambil dari argumen `tenant` tool; token yang tidak
   diberi akses ke tenant itu mendapat error `-32000`.
-- Tanpa `tokens.json`, satu-satunya gate adalah `REMEMBER_HTTP_TOKEN`
-  (server-wide). Keduanya bisa dipakai bersamaan.
+- Untuk deployment bersama, set `REMEMBER_REQUIRE_TENANT_AUTH=1` agar
+  server menolak akses tenant meskipun `tokens.json` tidak ada saat startup.
+  Kebijakan invalid selalu ditolak. Setelah kebijakan terdeteksi, kehilangan
+  file tidak membuka akses sampai server di-restart.
+- Bila memakai dua token yang berbeda, kirim `X-Remember-Server-Token`
+  untuk `REMEMBER_HTTP_TOKEN` dan `Authorization: Bearer` untuk token tenant.
+- Di Windows gunakan ID tenant huruf kecil agar dua ID tidak menunjuk file
+  yang sama. `tokens`, `subscriptions`, dan `schedule` dicadangkan.
 
 Semua tool scoping-nya per tenant; `tenant` diambil dari argumen tool, fallback
 ke env `REMEMBER_TENANT`, lalu `"default"`.
@@ -833,6 +840,11 @@ additive, top-k 10) dipasangkan dengan LLM reader hosted
 retry + checkpoint). Hasil dari file laporan
 (`data/locomo-llm-full10-top10.json`):
 
+Untuk run baru, `--predictions-out` menulis ke `PATH.partial` selama run
+dan mengganti `PATH` setelah selesai. Pindahkan file parsial atau pilih
+output baru sebelum memulai ulang. Angka di bawah adalah hasil historis,
+bukan skor ulang setelah perbaikan parser dan state retrieval.
+
 | Kategori | n | Recall@10 | QA F1 | Containment |
 |---|---|---|---|---|
 | adversarial | 446 | 0,946 | 0,826 | 0,827 |
@@ -1105,38 +1117,39 @@ ringkas). Biaya: latensi 15,5 dtk/soal (vs ~0,8 dtk single-pass).
 (“itu Joanna, bukan Nate…”) alih-alih abstain, dan judge mengharapkan
 abstention. Receipts: `bench-results/locomo-heldout-conv4-glm53-multi-*`.
 Aturan prompt pass 2 lalu ditambah larangan mengoreksi premis palsu
-(v2) dan diuji ulang pada conv-4 yang sama. **v2 menyelesaikan regresi
+(v2) dan diuji ulang pada conv-4 yang sama. Conv-4 adalah data pengembangan
+untuk v2, bukan holdout independen. **v2 menyelesaikan regresi
 tanpa mengorbankan keuntungan**: judge GLM **209/260 = 0,804 overall /
 0,759 answerable-only** (adversarial pulih 58/61, multi-hop **17/37**,
 temporal 30/40, single-hop 100/111), judge DeepSeek lintas-keluarga
 **201/260 = 0,773 overall / 0,719 answerable-only** (multi-hop 13/37,
 temporal 29/40). Token-F1 0,574 / containment 0,535 (setara baseline
 short). Latensi tetap ~15 dtk/soal. Receipts:
-`bench-results/locomo-heldout-conv4-glm53-multi-v2-*`. Angka overall
-conv-4 ini melampaui Uteke 0,722 pada item held-out yang sama — dengan
-caveat: satu percakapan held-out, single-judge, reader flash-free, dan
-belum equal-k/full-dataset terhadap protokol mereka; kemenangan
-keseluruhan tetap tidak diklaim.
+`bench-results/locomo-heldout-conv4-glm53-multi-v2-*`. Angka conv-4 ini
+tidak membuktikan keunggulan atas Uteke: split, anggaran konteks, dan
+protokol judge belum disamakan.
 
-Set held-out penuh 660 soal selesai dengan reader dua-pass v2 yang sama
+Hasil terpisah untuk conv-5–6 dengan reader dua-pass v2 yang sama
 (conv-5–6: 400 q, judge GLM **314/400 = 0,785** — adversarial 94/99,
 multi-hop **30/61**, temporal 34/50, single-hop 151/169, open-domain
-5/21; token-F1 0,620 / containment 0,600). **Gabungan 660 soal
+5/21; token-F1 0,620 / containment 0,600) dibanding **268/400 = 0,670**
+untuk short (judge GLM yang sama). **Gabungan 660 soal (pengembangan + evaluasi)
 (judge GLM): 523/660 = 0,792 overall / 0,742 answerable-only** —
 adversarial 152/160, single-hop 251/280, multi-hop **47/98**, temporal
 64/90, open-domain 9/32. Dibanding baseline short single-pass pada
-held-out yang sama dan judge yang sama (0,676 overall / 0,640
+gabungan yang sama dan judge yang sama (0,676 overall / 0,640
 answerable / multi-hop 25/98), dua-pass v2 menambah **+11,6 poin
 overall / +10,2 poin answerable / +22 soal multi-hop**. Judge DeepSeek lintas-keluarga
 mengonfirmasi gabungan: **504/660 = 0,764 overall / 0,704
 answerable-only** (multi-hop 37/98, temporal 62/90) — selisih judge
 GLM vs DeepSeek pada set yang sama ±2,9 poin, konsisten dengan bias
 self-family yang terukur sebelumnya. Latensi ~11,5–15 dtk/soal.
-Caveat tetap: single-judge per item, reader flash-free, dan
-belum equal-k/full-dataset terhadap protokol Uteke/Becos. Receipts:
+Caveat: multi-hop memakai bukti per sub-query dan dua panggilan, bukan
+konteks yang sama dengan short. Delta adalah hasil perubahan pipeline,
+bukan ablation reader dengan anggaran bukti sama. Receipts:
 `bench-results/locomo-heldout-conv56-glm53-multi-v2-*`.
 
-### LongMemEval-S (session-level, apel-ke-apel dengan Uteke)
+### LongMemEval-S (session-level, cakupan pertanyaan berbeda)
 
 Dataset yang sama (`longmemeval_s_cleaned.json`, 500 pertanyaan), metrik
 level-sesi yang sama (entry di-collapse ke peringkat sesi): konfigurasi
@@ -1150,9 +1163,9 @@ hashing + window=2, retrieval saja, selesai dalam 104 detik total.
 | any@10 | 0,986 | 0,986 | **0,994** | 0,988 |
 | strict@10 | 0,906 | 0,910 | 0,944 | 0,952 |
 
-Pada basis 500 yang sama, SessionRrf kita melampaui Uteke di any@5,
-strict@5, coverage@5, dan any@10, dan hanya tertinggal di strict@10
-(0,944 vs 0,952). Catatan kejujuannya: dataset cleaned yang sama, tapi
+Angka `remember` mencakup 500 soal; angka Uteke mencakup 470 karena
+tidak memasukkan 30 soal abstention. Perlu skor ulang pada subset yang
+sama untuk menyimpulkan menang atau kalah. Selain itu,
 unit retrieval kita tetap entry yang di-collapse ke sesi (budget 50 entry
 diperiksa untuk membentuk peringkat sesi), bukan index per-sesi seperti
 mereka — dan di LoCoMo, di mana bukti adalah turn, SessionRrf yang sama
@@ -1165,8 +1178,8 @@ persis menjadi bukti di benchmark itu. Sebagai daftar ketiga di dalam
 SessionRrf (`--sess-mean-list`, bobot 0,5 di tahap hybrid), ia menghasilkan
 any@5 0,982 / strict@5 **0,906** / cov@5 0,953 / any@10 0,994 /
 strict@10 0,946 / cov@10 0,976 di LME-S: strict@5 tertinggi yang pernah
-kami ukur (melampaui Uteke 0,876), tetapi strict@10 tetap di bawah mereka
-(0,952) — selisih 3 soal dari 500. Sebagai sinyal vektor *utama*
+kami ukur. Selisih terhadap Uteke bukan perbandingan pada soal yang sama.
+Sebagai sinyal vektor *utama*
 (`--fusion session-mean`, menggantikan max) ia justru lebih buruk
 (strict@5 0,886, strict@10 0,932) dan di held-out LoCoMo 0,844 — mean
 sebagai pengganti max ditolak; mean sebagai daftar tambahan setengah
@@ -1253,9 +1266,8 @@ window. Dua catatan penting:
   sebagai bonus additive) juga hanya +0,4 strict@5 atas additive BGE
   (0,862 vs 0,858) — dalam noise, tidak diadopsi. Varian session-mean di
   dalam SessionRrf (cosine sesi dari rata-rata vektor entry, bukan max)
-  menghasilkan any@5 0,982 / strict@5 0,886 / coverage@5 0,945 — tepat
-  menyamai any@5 Uteke dan melampaui strict@5 mereka (0,876), tapi tetap
-  di bawah SessionRrf-max (0,900) dan strict@10 (0,932 vs 0,952).
+  menghasilkan any@5 0,982 / strict@5 0,886 / coverage@5 0,945, tetap
+  di bawah strict@5 SessionRrf-max (0,900) pada set 500 soal.
   Mean-pooling adalah pendekatan tengah yang tidak memenangkan benchmark
   mana pun secara meyakinkan.
 
@@ -1327,7 +1339,7 @@ tests/fixtures/   Dataset LoCoMo mini untuk test offline
   memakai env `REMEMBER_TOKEN`; kelola token dengan `remember auth`
   (list/grant/revoke/rotate; rotate menghasilkan token 64-hex baru dan token
   lama berhenti bekerja seketika), dan setiap perubahan tercatat di
-  `audit/auth.jsonl` dengan seq berlanjut.
+  `admin-audit/auth.jsonl` dengan seq berlanjut.
 - `remember doctor` memeriksa kesehatan deployment secara offline (baca-saja):
   integritas store (duplikat id, `superseded_by` menggantung, TTL belum
   dipangkas, smoke recall, timestamp masa depan, konten kosong, model

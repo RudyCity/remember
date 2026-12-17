@@ -210,7 +210,7 @@ fn tools() -> Vec<Value> {
             "Maintenance pass: consolidate related memories into facts, then hard-delete superseded entries older than the prune window. Suitable for periodic scheduling.",
             json!({
                 "threshold": {"type": "number", "minimum": 0, "maximum": 1, "description": "Consolidation cosine threshold, default 0.62."},
-                "prune_after_days": {"type": "integer", "minimum": 1, "description": "Hard-delete superseded entries whose validity ended more than this many days ago (default 30; 0 disables pruning)."},
+                "prune_after_days": {"type": "integer", "minimum": 0, "description": "Hard-delete entries superseded more than this many days ago (default 30; 0 disables pruning)."},
                 "dry_run": {"type": "boolean", "description": "Preview what would happen without changing anything."},
                 "tenant": {"type": "string"}
             }),
@@ -259,7 +259,9 @@ fn tenant_from_args(
 /// client. When either is absent, everything stays open (local pipe).
 /// Returns Ok(tenant) or Err(message) shaped for a JSON-RPC tool error.
 pub(crate) fn check_stdio_access(registry: &TenantRegistry, tenant: &str) -> Result<(), String> {
-    let Some(file) = crate::auth::TokenFile::load(registry.root()).ok().flatten() else {
+    let Some(file) =
+        crate::auth::TokenFile::load(registry.root()).map_err(|_| "tenant policy unavailable")?
+    else {
         return Ok(());
     };
     let token = std::env::var("REMEMBER_TOKEN").ok();
@@ -267,7 +269,7 @@ pub(crate) fn check_stdio_access(registry: &TenantRegistry, tenant: &str) -> Res
         return Ok(()); // no token presented: local pipe stays open
     };
     let Some(grant) = file.grant_for(&token) else {
-        return Err(format!("unknown token '{token}'"));
+        return Err("unknown tenant token".into());
     };
     if !grant.tenants.contains(tenant) {
         return Err(format!("token is not granted access to tenant '{tenant}'"));
@@ -275,48 +277,28 @@ pub(crate) fn check_stdio_access(registry: &TenantRegistry, tenant: &str) -> Res
     Ok(())
 }
 
-/// Write-quota check shared by every transport. `tokens.json` grants can
-/// set `max_entries` per token; on stdio the "token" is taken from
-/// `REMEMBER_TOKEN` (single-tenant deployments name their one token there).
-/// Returns Ok(()) when the write is allowed, Err(message) otherwise.
-pub(crate) fn check_write_quota(
+fn stdio_entry_cap(
     registry: &TenantRegistry,
     tenant: &str,
     token: Option<&str>,
-) -> Result<(), String> {
-    let Some(file) = crate::auth::TokenFile::load(registry.root()).ok().flatten() else {
-        return Ok(()); // no tokens.json → no quotas anywhere
+) -> Result<Option<u64>, String> {
+    let Some(file) =
+        crate::auth::TokenFile::load(registry.root()).map_err(|_| "tenant policy unavailable")?
+    else {
+        return Ok(None);
     };
     let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
         // tokens.json exists but stdio presents no token: allow (the stdio
         // pipe is local and trusted; HTTP still enforces bearer tokens).
-        return Ok(());
+        return Ok(None);
     };
     let Some(grant) = file.grant_for(token) else {
-        return Err(format!("unknown token '{token}' for write quota"));
+        return Err("unknown tenant token for write quota".into());
     };
     if !grant.tenants.contains(tenant) {
         return Err(format!("token is not granted access to tenant '{tenant}'"));
     }
-    if let Some(cap) = grant.max_entries {
-        let at_cap = registry
-            .store(tenant)
-            .ok()
-            .map(|store| {
-                let guard = store
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.len() as u64 >= cap
-            })
-            .unwrap_or(true);
-        if at_cap {
-            return Err(format!(
-                "tenant '{tenant}' is at its entry quota ({cap}); \
-                 delete entries or raise max_entries in tokens.json"
-            ));
-        }
-    }
-    Ok(())
+    Ok(grant.max_entries)
 }
 
 /// Retrieve the memoised store for a tenant, locking out IO errors as tool errors.
@@ -389,18 +371,16 @@ fn handle_tools_call(registry: &TenantRegistry, params: &Value) -> Result<Value,
     check_stdio_access(registry, &tenant_for_gate)?;
     let token = std::env::var("REMEMBER_TOKEN").ok();
 
-    handle_tools_call_args_with_token(registry, &name, args, token.as_deref())
+    let cap = stdio_entry_cap(registry, &tenant_for_gate, token.as_deref())?;
+    handle_tools_call_args_with_cap(registry, &name, args, cap)
 }
 
-/// Per-tool dispatch shared by MCP (`tools/call`) and the REST `/v1/*`
-/// surface: pure argument handling, no transport-level auth (callers gate).
-/// The stdio write quota takes the resolved token instead of re-reading the
-/// process environment mid-request.
-fn handle_tools_call_args_with_token(
+// All transports authorize the tenant before calling this dispatcher.
+fn handle_tools_call_args_with_cap(
     registry: &TenantRegistry,
     name: &str,
     args: &Map<String, Value>,
-    token: Option<&str>,
+    cap: Option<u64>,
 ) -> Result<Value, String> {
     match name {
         "remember_add" => {
@@ -408,10 +388,6 @@ fn handle_tools_call_args_with_token(
                 .get("content")
                 .and_then(Value::as_str)
                 .ok_or("remember_add needs 'content' (string)")?;
-            // Write quota: enforced on every transport when tokens.json
-            // exists (stdio passes its resolved token; REST none).
-            let tenant = tenant_from_args(registry, args)?;
-            check_write_quota(registry, &tenant, token)?;
             let kind = match args.get("kind").and_then(Value::as_str) {
                 Some(k) => MemoryKind::parse(k).map_err(|e| e.to_string())?,
                 None => MemoryKind::Episodic,
@@ -454,6 +430,11 @@ fn handle_tools_call_args_with_token(
             let mut guard = store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cap) = cap.filter(|&cap| guard.len() as u64 >= cap) {
+                return Err(format!(
+                    "entry quota ({cap}) reached; delete entries or raise max_entries"
+                ));
+            }
             let entry = match &explicit_id {
                 Some(id) => guard
                     .remember_with_agent(id, content, kind, tags, importance, ttl, metadata, agent)
@@ -499,12 +480,8 @@ fn handle_tools_call_args_with_token(
                 .unwrap_or_default();
             let hits = if auto_multi_hop {
                 guard.recall_multi_hop_scoped(query, kind, limit, &cfg, &filter, agent)
-            } else if !agent.is_empty() {
-                guard.recall_agent(query, kind, limit, &cfg, agent)
-            } else if filter.is_empty() {
-                guard.recall_with(query, kind, limit, &cfg)
             } else {
-                guard.recall_filtered(query, kind, limit, &cfg, &filter)
+                guard.recall_scoped(query, kind, limit, &cfg, &filter, agent)
             };
             let list: Vec<Value> = hits.iter().map(entry_json).collect();
             let mut payload = json!({ "results": list });
@@ -717,7 +694,15 @@ fn handle_tools_call_args_with_token(
                 .get("threshold")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.62) as f32;
-            let prune_days = args.get("prune_after_days").and_then(Value::as_u64);
+            let prune_days = match args.get("prune_after_days") {
+                None => crate::reflect::ReflectOptions::default().prune_superseded_after_days,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .ok_or("prune_after_days must be a nonnegative integer")?,
+                )
+                .filter(|&days| days != 0),
+            };
             let dry_run = args
                 .get("dry_run")
                 .and_then(Value::as_bool)
@@ -753,18 +738,9 @@ fn handle_tools_call_args_with_token(
             })))
         }
         "remember_audit" => {
-            // The audit log for a tenant lives next to that tenant's store
-            // file: <store-dir>/audit/<tenant>.jsonl. For the tenant
-            // registry, resolve via the tenant path; for --db single-store
-            // mode (stdio without tenants), fall back to the db's parent.
             let tenant = tenant_from_args(registry, args)?;
-            let store_path = registry.store_path(&tenant).map_err(|e| e.to_string())?;
-            let log_path = store_path
-                .parent()
-                .map(|p| p.join("audit").join(format!("{}.jsonl", tenant)));
-            let Some(log_path) = log_path else {
-                return Err("cannot resolve audit log path".into());
-            };
+            let log_path = crate::audit::tenant_log_path(registry.root(), &tenant)
+                .map_err(|e| e.to_string())?;
             if !log_path.exists() {
                 return Ok(call_result(json!({
                     "events": [],
@@ -786,7 +762,12 @@ fn handle_tools_call_args_with_token(
                 .filter_map(|l| serde_json::from_str::<Value>(l).ok())
                 .filter(|e| {
                     tool_filter
-                        .map(|t| e.get("tool").and_then(Value::as_str) == Some(t))
+                        .map(|t| {
+                            e.get("tool").and_then(Value::as_str).is_some_and(|tool| {
+                                tool.strip_prefix("remember_").unwrap_or(tool)
+                                    == t.strip_prefix("remember_").unwrap_or(t)
+                            })
+                        })
                         .unwrap_or(true)
                 })
                 .filter(|e| {
@@ -842,19 +823,7 @@ fn handle_tools_call_args_with_token(
     }
 }
 
-/// REST-surface wrapper: no stdio token (the transport gates via bearer
-/// headers instead). Defined outside `mod http` so both surfaces share it.
-#[cfg_attr(not(feature = "mcp-http"), allow(dead_code))]
-fn handle_tools_call_args(
-    registry: &TenantRegistry,
-    name: &str,
-    args: &Map<String, Value>,
-) -> Result<Value, String> {
-    handle_tools_call_args_with_token(registry, name, args, None)
-}
-
-/// `resources/read` for `stats://<tenant>`: counts + latest entries.
-fn read_stats_resource(registry: &TenantRegistry, uri: &str) -> Result<Value, String> {
+fn stats_resource_tenant(uri: &str) -> Result<&str, String> {
     let tenant = uri
         .strip_prefix("stats://")
         .ok_or_else(|| format!("unsupported uri scheme (expected stats://<tenant>): {uri}"))?;
@@ -862,6 +831,12 @@ fn read_stats_resource(registry: &TenantRegistry, uri: &str) -> Result<Value, St
         return Err(format!("invalid stats uri: {uri}"));
     }
     crate::tenant::validate_tenant_id(tenant).map_err(|e| e.to_string())?;
+    Ok(tenant)
+}
+
+/// `resources/read` for `stats://<tenant>`: counts + latest entries.
+fn read_stats_resource(registry: &TenantRegistry, uri: &str) -> Result<Value, String> {
+    let tenant = stats_resource_tenant(uri)?;
     let store = registry.store(tenant).map_err(|e| e.to_string())?;
     let guard = store
         .lock()
@@ -888,6 +863,25 @@ fn read_stats_resource(registry: &TenantRegistry, uri: &str) -> Result<Value, St
     }))
 }
 
+fn list_stats_resources(
+    registry: &TenantRegistry,
+    allowed: impl Fn(&str) -> bool,
+) -> Result<Value, String> {
+    let resources: Vec<_> = registry
+        .list_allowed(allowed)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|summary| {
+            json!({
+                "uri": format!("stats://{}", summary.id),
+                "name": format!("memory stats for tenant {}", summary.id),
+                "mimeType": "application/json"
+            })
+        })
+        .collect();
+    Ok(json!({"resources": resources}))
+}
+
 /// Handle one request that MUST have an id; errors carry a JSON-RPC code.
 fn dispatch_inner(registry: &TenantRegistry, request: &Value) -> Result<Value, (i64, String)> {
     let method = request
@@ -903,21 +897,31 @@ fn dispatch_inner(registry: &TenantRegistry, request: &Value) -> Result<Value, (
         "tools/call" => handle_tools_call(registry, request.get("params").unwrap_or(&Value::Null))
             .map_err(|e| (-32_603_i64, e))?,
         "resources/list" => {
-            let mut contents = Vec::new();
-            for summary in registry.list().map_err(|e| (-32_603_i64, e.to_string()))? {
-                contents.push(json!({
-                    "uri": format!("stats://{}", summary.id),
-                    "name": format!("memory stats for tenant {}", summary.id),
-                    "mimeType": "application/json"
-                }));
-            }
-            json!({ "resources": contents })
+            let tokens = crate::auth::TokenFile::load(registry.root())
+                .map_err(|_| (-32_000, "tenant policy unavailable".into()))?;
+            let token = std::env::var("REMEMBER_TOKEN").ok();
+            let grant = match (
+                tokens.as_ref(),
+                token.as_deref().filter(|t| !t.trim().is_empty()),
+            ) {
+                (Some(file), Some(token)) => Some(
+                    file.grant_for(token)
+                        .ok_or((-32_000, "unknown tenant token".into()))?,
+                ),
+                _ => None,
+            };
+            list_stats_resources(registry, |tenant| {
+                grant.is_none_or(|g| g.tenants.contains(tenant))
+            })
+            .map_err(|e| (-32_603, e))?
         }
         "resources/read" => {
             let uri = request
                 .pointer("/params/uri")
                 .and_then(Value::as_str)
                 .ok_or((-32_602_i64, "resources/read params.uri missing".to_string()))?;
+            let tenant = stats_resource_tenant(uri).map_err(|e| (-32_602, e))?;
+            check_stdio_access(registry, tenant).map_err(|e| (-32_000, e))?;
             read_stats_resource(registry, uri).map_err(|e| (-32_603_i64, e))?
         }
         other => return Err((-32_601_i64, format!("method not found: {other}"))),
@@ -1028,8 +1032,7 @@ pub mod http {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use std::convert::Infallible;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use tokio::sync::watch;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// Audit writer shared by the dispatcher. Enabled via
     /// `REMEMBER_AUDIT=1` (or a non-empty `audit_root` on the router);
@@ -1077,31 +1080,36 @@ pub mod http {
 
     /// Shared server state: the registry plus per-session ids (the streamable
     /// HTTP spec issues `Mcp-Session-Id` on initialize). `store_events` is a
-    /// watch channel bumped whenever a tool mutates any tenant's store; SSE
-    /// subscribers receive a notification per bump.
+    /// channel carrying the tenant that committed each mutation.
     pub struct HttpState {
         pub(crate) registry: Arc<TenantRegistry>,
         session_counter: AtomicU64,
-        store_events: watch::Sender<u64>,
+        store_events: tokio::sync::broadcast::Sender<String>,
         /// Broadcast bus for per-entry subscriptions
         /// (`resources/subscribe` on memory:// URIs).
         entry_events: EntryBroadcast,
-        /// Server-wide bearer token (REMEMBER_HTTP_TOKEN), on top of any
-        /// per-tenant grants in tokens.json. Reserved for folding the
-        /// outer middleware into respond_to_with_auth.
-        #[allow(dead_code)]
-        server_token: Option<String>,
-        /// Monotonic counter feeding `store_events`.
-        event_counter: AtomicU64,
+        require_tenant_auth: AtomicBool,
         /// Audit log writer (shared across all tenants).
         audit: AuditState,
     }
 
     impl HttpState {
-        fn notify_store_change(&self) {
-            let _ = self
-                .store_events
-                .send(self.event_counter.fetch_add(1, Ordering::Relaxed));
+        fn notify_store_change(&self, tenant: &str) {
+            let _ = self.store_events.send(tenant.to_string());
+        }
+
+        fn tenant_policy(&self) -> Result<Option<crate::auth::TokenFile>, &'static str> {
+            match crate::auth::TokenFile::load(self.registry.root()) {
+                Ok(Some(file)) => {
+                    self.require_tenant_auth.store(true, Ordering::Release);
+                    Ok(Some(file))
+                }
+                Ok(None) if !self.require_tenant_auth.load(Ordering::Acquire) => Ok(None),
+                _ => {
+                    self.require_tenant_auth.store(true, Ordering::Release);
+                    Err("tenant policy unavailable")
+                }
+            }
         }
 
         /// Append one event to the audit log when auditing is on. Failures
@@ -1138,7 +1146,7 @@ pub mod http {
 
         /// Test hook: subscribe to the store-change stream.
         #[cfg(test)]
-        pub(crate) fn subscribe_events(&self) -> watch::Receiver<u64> {
+        pub(crate) fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<String> {
             self.store_events.subscribe()
         }
 
@@ -1165,7 +1173,8 @@ pub mod http {
             registry: Arc<TenantRegistry>,
             audit_enabled: bool,
         ) -> std::sync::Arc<Self> {
-            let (store_events, _) = watch::channel(0u64);
+            registry.set_audit_enabled(audit_enabled);
+            let (store_events, _) = tokio::sync::broadcast::channel(256);
             let (entry_events, _) = tokio::sync::broadcast::channel(256);
             let audit_root = registry.root().to_path_buf();
             std::sync::Arc::new(Self {
@@ -1173,8 +1182,7 @@ pub mod http {
                 session_counter: AtomicU64::new(1),
                 store_events,
                 entry_events,
-                server_token: None,
-                event_counter: AtomicU64::new(1),
+                require_tenant_auth: AtomicBool::new(false),
                 audit: AuditState {
                     auditor: crate::audit::Auditor::new(audit_root),
                     enabled: audit_enabled,
@@ -1192,6 +1200,18 @@ pub mod http {
                 "error": {"code": code, "message": message}
             })),
         )
+    }
+
+    fn tenant_bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .or_else(|| {
+                headers
+                    .get("x-remember-token")
+                    .and_then(|v| v.to_str().ok())
+            })
     }
 
     /// POST /mcp — one JSON-RPC message (or batch) in, response out.
@@ -1281,6 +1301,32 @@ pub mod http {
                 .into_response();
         }
         let tenant_filter = params.get("tenant").cloned();
+        let bearer = tenant_bearer(&headers).map(str::to_owned);
+        let Ok(policy) = state.tenant_policy() else {
+            return json_rpc_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                -32_000,
+                "tenant policy unavailable",
+            )
+            .into_response();
+        };
+        if let Some(policy) = &policy {
+            let Some(grant) = bearer.as_deref().and_then(|token| policy.grant_for(token)) else {
+                return json_rpc_error(
+                    StatusCode::UNAUTHORIZED,
+                    -32_000,
+                    "unknown or missing bearer token",
+                )
+                .into_response();
+            };
+            if tenant_filter
+                .as_ref()
+                .is_some_and(|tenant| !grant.tenants.contains(tenant))
+            {
+                return json_rpc_error(StatusCode::FORBIDDEN, -32_000, "tenant not granted")
+                    .into_response();
+            }
+        }
         // Per-entry subscriptions: ?subscribe=memory://t/id,memory://t/id2,
         // or ?client=<id> to restore the persisted list from disk.
         let mut subscriptions: Vec<EntrySubscription> = params
@@ -1310,15 +1356,13 @@ pub mod http {
         } else {
             Some(state.subscribe_entries_public())
         };
-        // Drop into the stream and consume the initial snapshot there, so
-        // the first .changed() waits for a real mutation rather than echoing
-        // the subscription snapshot.
         let stream = async_stream::stream! {
-            // Consume the initial snapshot: the first .changed() then waits
-            // for a real mutation rather than echoing the subscription value.
-            {
-                let _initial = receiver.borrow_and_update();
-            }
+            let can_receive = |tenant: &str| {
+                tenant_filter.as_ref().is_none_or(|filter| filter == tenant)
+                    && state.tenant_policy().is_ok_and(|policy| {
+                        crate::auth::check(&policy, bearer.as_deref(), tenant).is_ok()
+                    })
+            };
             // Initial hello so clients know the stream is live.
             let hello = match Event::default().event("message").json_data(json!({
                 "jsonrpc": "2.0",
@@ -1331,19 +1375,19 @@ pub mod http {
             yield Ok::<_, Infallible>(hello);
             loop {
                 tokio::select! {
-                    changed = receiver.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        {
-                            let _value = receiver.borrow_and_update();
-                        }
+                    changed = receiver.recv() => {
+                        let tenant = match changed {
+                            Ok(tenant) => tenant,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        };
+                        if !can_receive(&tenant) { continue; }
                         let payload = json!({
                             "jsonrpc": "2.0",
                             "method": "notifications/resources/updated",
                             "params": {
                                 "hint": "store changed",
-                                "tenant": tenant_filter,
+                                "tenant": tenant,
                             }
                         });
                         yield Ok::<_, Infallible>(match Event::default().event("message").json_data(payload) {
@@ -1357,14 +1401,16 @@ pub mod http {
                             None => std::future::pending().await,
                         }
                     } => {
-                        let Ok((tenant, entry_id, what)) = entry else {
-                            break; // bus closed
+                        let (tenant, entry_id, what) = match entry {
+                            Ok(event) => event,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         };
                         // Deliver only entries this stream subscribed to.
                         let matches = subscriptions.iter().any(|sub| {
                             sub.tenant == tenant && sub.entry_id == entry_id
                         });
-                        if !matches {
+                        if !matches || !can_receive(&tenant) {
                             continue;
                         }
                         let payload = json!({
@@ -1421,94 +1467,85 @@ pub mod http {
         request: &Value,
         headers: &axum::http::HeaderMap,
     ) -> Value {
-        // resources/subscribe & unsubscribe need the entry bus, which lives
-        // on HttpState (HTTP-only), so handle them here before dispatch.
-        if let Some(method) = request.get("method").and_then(Value::as_str) {
-            if matches!(method, "resources/subscribe" | "resources/unsubscribe") {
-                return handle_entry_subscription(state, request, method, headers);
-            }
-        }
-        // Per-tenant auth applies only when tokens.json exists.
-        let tokens = crate::auth::TokenFile::load(state.registry.root())
-            .ok()
-            .flatten();
-        let Some(tokens) = tokens else {
-            let response = respond_to(&state.registry, request);
-            bump_if_mutation(state, request, &response);
-            return response;
-        };
-        let bearer = |headers: &axum::http::HeaderMap| -> Option<String> {
-            headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .or_else(|| {
-                    headers
-                        .get("x-remember-token")
-                        .and_then(|v| v.to_str().ok())
-                })
-                .map(str::to_string)
-        };
+        let tokens = state.tenant_policy();
+        let bearer = tenant_bearer(headers);
         let check_one = |req: &Value| -> Option<Value> {
-            // Which tenant does this request address?
-            let tenant = req
-                .pointer("/params/arguments/tenant")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| std::env::var("REMEMBER_TENANT").ok())
-                .unwrap_or_else(|| "default".to_string());
-            match crate::auth::check(&Some(tokens.clone()), bearer(headers).as_deref(), &tenant) {
-                Ok(AuthCheck::Open) => dispatch(&state.registry, req),
-                Ok(AuthCheck::Allowed { max_entries }) => {
-                    // Quota: refuse writes when the tenant is at/over cap.
-                    if let Some(cap) = max_entries {
-                        let is_write = req
-                            .pointer("/params/name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n == "remember_add");
-                        if is_write {
-                            let at_cap = state
-                                .registry
-                                .store(&tenant)
-                                .ok()
-                                .map(|store| {
-                                    let guard = store
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    guard.len() as u64 >= cap
-                                })
-                                .unwrap_or(true);
-                            if at_cap {
-                                let id = req.get("id").cloned().unwrap_or(Value::Null);
-                                return Some(super::rpc_error(
-                                    id,
-                                    -32_603,
-                                    &format!(
-                                        "tenant '{tenant}' is at its entry quota ({cap}); \
-                                         delete entries or raise max_entries in tokens.json"
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                    dispatch(&state.registry, req)
-                }
-                Err(AuthError::Unauthorized) => {
-                    let id = req.get("id").cloned().unwrap_or(Value::Null);
-                    Some(super::rpc_error(
-                        id,
+            let id = req.get("id")?.clone();
+            let failure = |code, msg: &str| Some(super::rpc_error(id.clone(), code, msg));
+            let Ok(tokens) = &tokens else {
+                return failure(-32_000, "tenant policy unavailable");
+            };
+            let grant = if let Some(file) = tokens {
+                let Some(grant) = bearer.and_then(|token| file.grant_for(token)) else {
+                    return failure(
                         -32_000,
                         "unknown or missing bearer token for per-tenant auth",
-                    ))
+                    );
+                };
+                Some(grant)
+            } else {
+                None
+            };
+            let allowed = |tenant: &str| grant.is_none_or(|grant| grant.tenants.contains(tenant));
+            let method = req
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let result = match method {
+                "resources/list" => list_stats_resources(&state.registry, allowed),
+                "resources/read" => {
+                    let Some(uri) = req.pointer("/params/uri").and_then(Value::as_str) else {
+                        return failure(-32_602, "resources/read params.uri missing");
+                    };
+                    let tenant = match stats_resource_tenant(uri) {
+                        Ok(tenant) => tenant,
+                        Err(e) => return failure(-32_602, &e),
+                    };
+                    if !allowed(tenant) {
+                        return failure(-32_000, "token is not granted access to tenant");
+                    }
+                    read_stats_resource(&state.registry, uri)
                 }
-                Err(AuthError::TenantForbidden) => {
-                    let id = req.get("id").cloned().unwrap_or(Value::Null);
-                    Some(super::rpc_error(
-                        id,
-                        -32_000,
-                        &format!("token is not granted access to tenant '{tenant}'"),
-                    ))
+                "resources/subscribe" | "resources/unsubscribe" => {
+                    return Some(handle_entry_subscription(state, req, method, grant));
                 }
+                "tools/call" => {
+                    let Some(name) = req.pointer("/params/name").and_then(Value::as_str) else {
+                        return failure(-32_602, "tools/call params.name missing");
+                    };
+                    let empty = Map::new();
+                    let args = req
+                        .pointer("/params/arguments")
+                        .and_then(Value::as_object)
+                        .unwrap_or(&empty);
+                    let tenant = match tenant_from_args(&state.registry, args) {
+                        Ok(tenant) => tenant,
+                        Err(e) => return failure(-32_602, &e),
+                    };
+                    if !allowed(&tenant) {
+                        return failure(-32_000, "token is not granted access to tenant");
+                    }
+                    if grant.is_some() && name == "remember_doctor" {
+                        return failure(
+                            -32_000,
+                            "deployment diagnostics require local administration",
+                        );
+                    }
+                    handle_tools_call_args_with_cap(
+                        &state.registry,
+                        name,
+                        args,
+                        grant.and_then(|g| g.max_entries),
+                    )
+                }
+                _ => return dispatch(&state.registry, req),
+            };
+            match result {
+                Ok(result) => {
+                    bump_if_mutation(state, req, &result);
+                    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                }
+                Err(e) => failure(-32_603, &e),
             }
         };
         let response = match request {
@@ -1522,7 +1559,6 @@ pub mod http {
             }
             single => check_one(single).unwrap_or(Value::Null),
         };
-        bump_if_mutation(state, request, &response);
         response
     }
 
@@ -1546,46 +1582,19 @@ pub mod http {
                 | Some("remember_reflect")
         ) && !response.is_null()
         {
-            state.notify_store_change();
+            state.notify_store_change(&tenant);
             notify_entry_changes_for(state, tool, &tenant, request, response);
             audit_mutation(state, tool, &tenant, request);
         }
     }
 
-    /// Append one audit event per mutation, with the arguments snapshot so
-    /// replay can rebuild content (adds record `content`; supersede records
-    /// both ids).
+    // Store mutations log entry changes themselves; only aggregates belong here.
     fn audit_mutation(state: &HttpState, tool: Option<&str>, tenant: &str, request: &Value) {
         let args = request
             .pointer("/params/arguments")
             .cloned()
             .unwrap_or(json!({}));
         match tool {
-            Some("remember_add") => {
-                let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-                state.audit(
-                    tenant,
-                    "remember_add",
-                    None,
-                    Some("created"),
-                    Some(json!({"content": content})),
-                );
-            }
-            Some("remember_forget") => {
-                let id = args.get("id").and_then(Value::as_str);
-                state.audit(tenant, "remember_forget", id, Some("deleted"), None);
-            }
-            Some("remember_supersede") => {
-                let old_id = args.get("old_id").and_then(Value::as_str);
-                let new_id = args.get("new_id").and_then(Value::as_str);
-                state.audit(
-                    tenant,
-                    "remember_supersede",
-                    old_id,
-                    Some("superseded"),
-                    Some(json!({"old_id": old_id, "new_id": new_id})),
-                );
-            }
             Some("remember_consolidate") | Some("remember_reflect") => {
                 state.audit(
                     tenant,
@@ -1683,7 +1692,7 @@ pub mod http {
         state: &HttpState,
         request: &Value,
         method: &str,
-        headers: &axum::http::HeaderMap,
+        grant: Option<&crate::auth::TokenGrant>,
     ) -> Value {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let uri = match request.pointer("/params/uri").and_then(Value::as_str) {
@@ -1699,34 +1708,8 @@ pub mod http {
                 &format!("unsupported subscription uri (memory://<tenant>/<entry-id>): {uri}"),
             );
         };
-        // Auth: the tenant being subscribed must be accessible with the
-        // presented token (per-tenant grants) — same rule as tool calls.
-        let tokens = crate::auth::TokenFile::load(state.registry.root())
-            .ok()
-            .flatten();
-        if let Some(tokens) = &tokens {
-            let bearer = headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .or_else(|| {
-                    headers
-                        .get("x-remember-token")
-                        .and_then(|v| v.to_str().ok())
-                });
-            match crate::auth::check(&Some(tokens.clone()), bearer, &target.tenant) {
-                Ok(AuthCheck::Open) | Ok(AuthCheck::Allowed { .. }) => {}
-                Err(AuthError::Unauthorized) => {
-                    return super::rpc_error(id, -32_000, "unknown or missing bearer token");
-                }
-                Err(AuthError::TenantForbidden) => {
-                    return super::rpc_error(
-                        id,
-                        -32_000,
-                        &format!("token is not granted access to tenant '{}'", target.tenant),
-                    );
-                }
-            }
+        if grant.is_some_and(|g| !g.tenants.contains(&target.tenant)) {
+            return super::rpc_error(id, -32_000, "token is not granted access to tenant");
         }
         // Validate the entry actually exists (subscribe to a ghost is a
         // client bug; surface it).
@@ -1800,10 +1783,7 @@ pub mod http {
         headers: axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
     ) -> axum::response::Response {
-        rest_tool_call(&state, &headers, body, "remember_add", |args| {
-            handle_tools_call_args(&state.registry, "remember_add", args)
-        })
-        .await
+        rest_tool_call(&state, &headers, body, "remember_add").await
     }
 
     /// POST /v1/recall — plain-JSON hybrid recall.
@@ -1813,10 +1793,7 @@ pub mod http {
         headers: axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
     ) -> axum::response::Response {
-        rest_tool_call(&state, &headers, body, "remember_recall", |args| {
-            handle_tools_call_args(&state.registry, "remember_recall", args)
-        })
-        .await
+        rest_tool_call(&state, &headers, body, "remember_recall").await
     }
 
     /// POST /v1/list — plain-JSON recency list.
@@ -1825,10 +1802,7 @@ pub mod http {
         headers: axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
     ) -> axum::response::Response {
-        rest_tool_call(&state, &headers, body, "remember_list", |args| {
-            handle_tools_call_args(&state.registry, "remember_list", args)
-        })
-        .await
+        rest_tool_call(&state, &headers, body, "remember_list").await
     }
 
     /// POST /v1/forget — delete one entry by id.
@@ -1837,10 +1811,7 @@ pub mod http {
         headers: axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
     ) -> axum::response::Response {
-        rest_tool_call(&state, &headers, body, "remember_forget", |args| {
-            handle_tools_call_args(&state.registry, "remember_forget", args)
-        })
-        .await
+        rest_tool_call(&state, &headers, body, "remember_forget").await
     }
 
     /// POST /v1/forget-where — bulk delete by metadata filter.
@@ -1849,10 +1820,7 @@ pub mod http {
         headers: axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
     ) -> axum::response::Response {
-        rest_tool_call(&state, &headers, body, "remember_forget_where", |args| {
-            handle_tools_call_args(&state.registry, "remember_forget_where", args)
-        })
-        .await
+        rest_tool_call(&state, &headers, body, "remember_forget_where").await
     }
 
     /// POST /v1/forget-agent — bulk delete by agent id.
@@ -1861,10 +1829,7 @@ pub mod http {
         headers: axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
     ) -> axum::response::Response {
-        rest_tool_call(&state, &headers, body, "remember_forget_agent", |args| {
-            handle_tools_call_args(&state.registry, "remember_forget_agent", args)
-        })
-        .await
+        rest_tool_call(&state, &headers, body, "remember_forget_agent").await
     }
 
     /// POST /v1/clear — remove every entry in one tenant.
@@ -1873,10 +1838,7 @@ pub mod http {
         headers: axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
     ) -> axum::response::Response {
-        rest_tool_call(&state, &headers, body, "remember_clear", |args| {
-            handle_tools_call_args(&state.registry, "remember_clear", args)
-        })
-        .await
+        rest_tool_call(&state, &headers, body, "remember_clear").await
     }
 
     /// GET /v1/stats?tenant= — tenant entry counts.
@@ -1896,7 +1858,6 @@ pub mod http {
             &headers,
             "remember_stats",
             serde_json::Value::Object(args),
-            |args| handle_tools_call_args(&state.registry, "remember_stats", args),
         )
         .await
     }
@@ -1907,10 +1868,7 @@ pub mod http {
         headers: axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
     ) -> axum::response::Response {
-        rest_tool_call(&state, &headers, body, "remember_supersede", |args| {
-            handle_tools_call_args(&state.registry, "remember_supersede", args)
-        })
-        .await
+        rest_tool_call(&state, &headers, body, "remember_supersede").await
     }
 
     /// POST /v1/audit — read a tenant's audit log (same filters as the MCP
@@ -1920,10 +1878,7 @@ pub mod http {
         headers: axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
     ) -> axum::response::Response {
-        rest_tool_call(&state, &headers, body, "remember_audit", |args| {
-            handle_tools_call_args(&state.registry, "remember_audit", args)
-        })
-        .await
+        rest_tool_call(&state, &headers, body, "remember_audit").await
     }
 
     /// Shared REST plumbing: per-tenant auth + write quota (same rules as
@@ -1935,7 +1890,6 @@ pub mod http {
         headers: &axum::http::HeaderMap,
         body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
         tool: &'static str,
-        handler: impl FnOnce(&serde_json::Map<String, Value>) -> Result<Value, String>,
     ) -> axum::response::Response {
         let body = match body {
             Ok(Json(value)) => value,
@@ -1947,7 +1901,7 @@ pub mod http {
                 )
             }
         };
-        rest_dispatch(state, headers, tool, body, handler).await
+        rest_dispatch(state, headers, tool, body).await
     }
 
     async fn rest_dispatch(
@@ -1955,84 +1909,7 @@ pub mod http {
         headers: &axum::http::HeaderMap,
         tool: &'static str,
         body: Value,
-        handler: impl FnOnce(&serde_json::Map<String, Value>) -> Result<Value, String>,
     ) -> axum::response::Response {
-        // Per-tenant auth (tokens.json), identical to /mcp tool calls.
-        let tokens = crate::auth::TokenFile::load(state.registry.root())
-            .ok()
-            .flatten();
-        let tenant = body
-            .get("tenant")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| std::env::var("REMEMBER_TENANT").ok())
-            .unwrap_or_else(|| "default".to_string());
-        if let Some(tokens) = &tokens {
-            let bearer = headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .or_else(|| {
-                    headers
-                        .get("x-remember-token")
-                        .and_then(|v| v.to_str().ok())
-                });
-            match crate::auth::check(&Some(tokens.clone()), bearer, &tenant) {
-                Ok(AuthCheck::Open) => {}
-                Ok(AuthCheck::Allowed { max_entries }) => {
-                    // Quota: writes are refused at/over the tenant cap.
-                    let is_write = matches!(
-                        tool,
-                        "remember_add"
-                            | "remember_clear"
-                            | "remember_forget"
-                            | "remember_forget_where"
-                            | "remember_forget_agent"
-                    );
-                    if is_write {
-                        if let Some(cap) = max_entries {
-                            let at_cap = state
-                                .registry
-                                .store(&tenant)
-                                .ok()
-                                .map(|store| {
-                                    let guard = store
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    guard.len() as u64 >= cap
-                                })
-                                .unwrap_or(true);
-                            if at_cap {
-                                return rest_error(
-                                    axum::http::StatusCode::FORBIDDEN,
-                                    "QUOTA_EXCEEDED",
-                                    &format!(
-                                        "tenant '{tenant}' is at its entry quota ({cap}); \
-                                         delete entries or raise max_entries in tokens.json"
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(AuthError::Unauthorized) => {
-                    return rest_error(
-                        axum::http::StatusCode::UNAUTHORIZED,
-                        "UNAUTHORIZED",
-                        "unknown or missing bearer token for per-tenant auth",
-                    )
-                }
-                Err(AuthError::TenantForbidden) => {
-                    return rest_error(
-                        axum::http::StatusCode::FORBIDDEN,
-                        "TENANT_FORBIDDEN",
-                        &format!("token is not granted access to tenant '{tenant}'"),
-                    )
-                }
-            }
-        }
         let Some(args) = body.as_object() else {
             return rest_error(
                 axum::http::StatusCode::BAD_REQUEST,
@@ -2040,21 +1917,42 @@ pub mod http {
                 "request body must be a JSON object",
             );
         };
-        // GET-style args (stats via query string) carry the tenant there.
-        let args = if !args.contains_key("tenant") && !tool.is_empty() && tool == "remember_stats" {
-            let mut merged = args.clone();
-            merged.insert("tenant".into(), json!(tenant));
-            merged
-        } else {
-            args.to_owned()
+        let tenant = match tenant_from_args(&state.registry, args) {
+            Ok(tenant) => tenant,
+            Err(e) => return rest_error(StatusCode::BAD_REQUEST, "INVALID_TENANT", &e),
         };
-        match handler(&args) {
+        let Ok(tokens) = state.tenant_policy() else {
+            return rest_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "TENANT_POLICY_UNAVAILABLE",
+                "tenant policy unavailable",
+            );
+        };
+        let cap = match crate::auth::check(&tokens, tenant_bearer(headers), &tenant) {
+            Ok(AuthCheck::Open) => None,
+            Ok(AuthCheck::Allowed { max_entries }) => max_entries,
+            Err(AuthError::Unauthorized) => {
+                return rest_error(
+                    StatusCode::UNAUTHORIZED,
+                    "UNAUTHORIZED",
+                    "unknown or missing bearer token for per-tenant auth",
+                )
+            }
+            Err(AuthError::TenantForbidden) => {
+                return rest_error(
+                    StatusCode::FORBIDDEN,
+                    "TENANT_FORBIDDEN",
+                    "token is not granted access to tenant",
+                )
+            }
+        };
+        match handle_tools_call_args_with_cap(&state.registry, tool, args, cap) {
             Ok(result) => {
                 // Mutation bumps identical to the /mcp path.
                 bump_if_mutation(
                     state,
                     &json!({"params": {"name": tool, "arguments": args}}),
-                    &json!({"content": [{"text": serde_json::to_string(&result).unwrap_or_default()}]}),
+                    &result,
                 );
                 // The tool handler returns an MCP `call_result` envelope
                 // ({content:[{text: "..."}]}); the REST surface unwraps it
@@ -2071,7 +1969,10 @@ pub mod http {
                     .body(axum::body::Body::from(payload))
                     .unwrap()
             }
-            Err(message) => rest_error(axum::http::StatusCode::BAD_REQUEST, "TOOL_ERROR", &message),
+            Err(message) if message.starts_with("entry quota (") => {
+                rest_error(StatusCode::FORBIDDEN, "QUOTA_EXCEEDED", &message)
+            }
+            Err(message) => rest_error(StatusCode::BAD_REQUEST, "TOOL_ERROR", &message),
         }
     }
 
@@ -2090,17 +1991,18 @@ pub mod http {
     }
 
     pub fn router(registry: Arc<TenantRegistry>, token: Option<String>) -> Router {
-        let (store_events, _) = watch::channel(0u64);
+        let (store_events, _) = tokio::sync::broadcast::channel(256);
         let (entry_events, _) = tokio::sync::broadcast::channel(256);
-        let audit_enabled = std::env::var("REMEMBER_AUDIT")
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false);
+        let audit_enabled = crate::memory::audit_enabled();
+        registry.set_audit_enabled(audit_enabled);
         let audit_root = registry.root().to_path_buf();
+        let require_tenant_auth = std::env::var("REMEMBER_REQUIRE_TENANT_AUTH")
+            .is_ok_and(|v| v == "1")
+            || !matches!(crate::auth::TokenFile::load(registry.root()), Ok(None));
         let state = std::sync::Arc::new(HttpState {
             registry,
             session_counter: AtomicU64::new(1),
-            server_token: token.clone(),
-            event_counter: AtomicU64::new(1),
+            require_tenant_auth: AtomicBool::new(require_tenant_auth),
             store_events,
             entry_events,
             audit: AuditState {
@@ -2130,15 +2032,9 @@ pub mod http {
                         if let Some(token) = expected {
                             let provided = request
                                 .headers()
-                                .get("authorization")
+                                .get("x-remember-server-token")
                                 .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.strip_prefix("Bearer "))
-                                .or_else(|| {
-                                    request
-                                        .headers()
-                                        .get("x-remember-token")
-                                        .and_then(|v| v.to_str().ok())
-                                });
+                                .or_else(|| tenant_bearer(request.headers()));
                             if provided != Some(token.as_str()) {
                                 return json_rpc_error(
                                     StatusCode::UNAUTHORIZED,
@@ -2797,53 +2693,71 @@ mod tests {
 
     #[test]
     #[cfg(feature = "mcp-http")]
+    fn resource_listing_and_reads_follow_tenant_grants() {
+        let dir = temp_dir("resource-grants");
+        let registry = registry_in(&dir);
+        for tenant in ["team-a", "team-b"] {
+            registry
+                .store(tenant)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .remember("fixture", MemoryKind::Episodic, vec![], 0.5, None)
+                .unwrap();
+        }
+        let mut policy = crate::auth::TokenFile::default();
+        policy.grant("fixture-team-a", ["team-a".to_string()]);
+        policy.save(&dir).unwrap();
+        let state = http::HttpState::for_tests(registry);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", "Bearer fixture-team-a".parse().unwrap());
+        let dispatch = |req| http::respond_to_with_auth(&state, &req, &headers);
+        let listing = dispatch(request(1, "resources/list", json!({})));
+        let resources = listing["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], "stats://team-a");
+        let read = |tenant| {
+            request(
+                2,
+                "resources/read",
+                json!({"uri": format!("stats://{tenant}")}),
+            )
+        };
+        assert!(dispatch(read("team-a")).get("result").is_some());
+        assert!(dispatch(read("team-b")).get("error").is_some());
+
+        std::fs::write(dir.join(crate::auth::TOKENS_FILE), b"").unwrap();
+        assert!(dispatch(read("team-a")).get("error").is_some());
+        std::fs::remove_file(dir.join(crate::auth::TOKENS_FILE)).unwrap();
+        assert!(dispatch(read("team-a")).get("error").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
     fn store_events_channel_notifies_on_mutation() {
-        // The SSE endpoint itself needs an HTTP runtime; the unit-testable
-        // core is the watch channel wiring: mutate → notify_store_change →
-        // subscriber sees a bumped counter.
         let dir = temp_dir("sse-events");
         let registry = registry_in(&dir);
         let state = http::HttpState::for_tests(registry);
         let mut receiver = state.subscribe_events();
-        let before = *receiver.borrow();
-
-        // A mutating tool call through the auth-aware dispatcher bumps it.
         let add_request = request(
             1,
             "tools/call",
             json!({"name": "remember_add", "arguments": {"content": "sse test", "tenant": "sse"}}),
         );
         let response = http::respond_to_with_auth(&state, &add_request, &Default::default());
-        assert!(!response.is_null(), "add must succeed");
-
-        // watch only holds the latest value; poll with a timeout via
-        // has_changed + short retry loop (channel is synchronous here).
-        let mut bumped = false;
-        for _ in 0..50 {
-            if receiver.has_changed().is_ok_and(|changed| changed) {
-                bumped = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(bumped, "store change must bump the SSE event counter");
-        assert!(*receiver.borrow_and_update() > before);
-
-        // A read-only call must NOT bump. First consume the pending change
-        // (borrow_and_update clears the seen flag), then check nothing new
-        // arrives after a read-only call.
-        let _ = receiver.borrow_and_update();
+        assert!(response.get("result").is_some(), "{response}");
+        assert_eq!(receiver.try_recv().unwrap(), "sse");
         let read_request = request(
             2,
             "tools/call",
             json!({"name": "remember_stats", "arguments": {"tenant": "sse"}}),
         );
         let _ = http::respond_to_with_auth(&state, &read_request, &Default::default());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        assert!(
-            !receiver.has_changed().is_ok_and(|changed| changed),
-            "read-only tool calls must not bump the stream"
-        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2851,7 +2765,7 @@ mod tests {
     #[cfg(feature = "mcp-http")]
     fn audit_log_records_mutations_and_replays() {
         // Auditing on: every mutating tool call appends one JSONL line under
-        // <root>/audit/<tenant>.jsonl; the log replays into a fresh store.
+        // The tenant log replays into a fresh store.
         let dir = temp_dir("audit-dispatch");
         let registry = registry_in(&dir);
         let state = http::HttpState::with_audit(registry.clone(), true);
@@ -2880,7 +2794,7 @@ mod tests {
         let auditor = crate::audit::Auditor::new(dir.clone());
         let events = auditor.read("aud").unwrap();
         assert_eq!(events.len(), 2, "two adds recorded");
-        assert_eq!(events[0].tool, "remember_add");
+        assert_eq!(events[0].tool, "add");
         assert_eq!(events[0].change.as_deref(), Some("created"));
         assert_eq!(
             events[0]
@@ -3343,11 +3257,7 @@ mod tests {
             "last URI removed → client entry dropped → empty file"
         );
 
-        // Token-lifecycle audit: subscribe + unsubscribe both recorded in
-        // audit/auth.jsonl with the client as the subject and mcp as actor.
-        // Read the file directly: the token log's schema (action/token)
-        // differs from the store-audit schema (tool/tenant).
-        let raw = std::fs::read_to_string(dir.join("audit").join("auth.jsonl"))
+        let raw = std::fs::read_to_string(dir.join("admin-audit").join("auth.jsonl"))
             .expect("token audit log written");
         let token_events: Vec<Value> = raw
             .lines()
@@ -3360,7 +3270,7 @@ mod tests {
             "one subscribe + one unsubscribe event: {token_events:?}"
         );
         assert_eq!(token_events[0]["action"], "subscribe");
-        assert_eq!(token_events[0]["token"], "web-1");
+        assert_eq!(token_events[0]["client"], "web-1");
         assert_eq!(token_events[0]["tenants"], json!(["p"]));
         assert_eq!(token_events[0]["actor"], "mcp");
         assert_eq!(token_events[1]["action"], "unsubscribe");

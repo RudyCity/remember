@@ -294,20 +294,28 @@ impl LlmReader {
                     // next model candidate before sleeping — the point of
                     // the fallback list is that some free providers stay
                     // alive while others are overloaded.
-                    let rate_limited = last_error.contains("429")
-                        || last_error.contains("Status(5")
-                        || last_error.contains("503")
-                        || last_error.contains("502");
-                    if rate_limited {
-                        self.on_rate_limited();
-                        if self.rotate_model() {
-                            eprintln!(
-                                "llm attempt {} failed ({last_error}); switching to model {}",
-                                attempt + 1,
-                                self.current_model()
-                            );
-                            continue;
+                    let status = last_error
+                        .strip_prefix("StatusCode(")
+                        .and_then(|value| value.strip_suffix(')'))
+                        .and_then(|code| code.parse::<u16>().ok());
+                    if let Some(status @ 400..=499) = status {
+                        if status != 408 && status != 429 {
+                            return Err(last_error);
                         }
+                    }
+                    if status == Some(429) {
+                        self.on_rate_limited();
+                    } else {
+                        self.on_success();
+                    }
+                    if attempt < 4 && matches!(status, Some(429 | 500..=599)) && self.rotate_model()
+                    {
+                        eprintln!(
+                            "llm attempt {} failed ({last_error}); switching to model {}",
+                            attempt + 1,
+                            self.current_model()
+                        );
+                        continue;
                     }
                     if attempt < 4 {
                         let backoff = std::time::Duration::from_secs(1 << attempt.min(4));
@@ -484,10 +492,6 @@ impl LlmReader {
                 .send_json(payload)
                 .map_err(|e| format!("{e:?}"))?;
             let status = response.status().as_u16();
-            let body: serde_json::Value = response
-                .body_mut()
-                .read_json()
-                .map_err(|e| format!("parse: {e:?}"))?;
             if status == 400 && send_reasoning_off {
                 // Provider rejects the reasoning field: drop it and try again
                 // immediately (the model will think in-band instead; the
@@ -495,33 +499,52 @@ impl LlmReader {
                 send_reasoning_off = false;
                 continue;
             }
-            if status == 400 {
-                let message = body["error"]["message"].as_str().unwrap_or("");
-                return Err(format!("StatusCode(400): {message}"));
-            }
-            if status == 429 || status >= 500 {
+            if !(200..300).contains(&status) {
                 return Err(format!("StatusCode({status})"));
             }
-            let choice = &body["choices"][0];
-            let truncated = choice["finish_reason"].as_str() == Some("length");
-            if truncated && budget < cap {
+            let body: serde_json::Value = response
+                .body_mut()
+                .read_json()
+                .map_err(|e| format!("invalid completion response: {e:?}"))?;
+            let choice = body
+                .pointer("/choices/0")
+                .filter(|choice| choice.is_object())
+                .ok_or("completion response has no choice")?;
+            if choice["finish_reason"].as_str() == Some("length") && budget < cap {
                 budget = (budget.saturating_mul(2)).min(cap);
                 continue;
             }
-            let message = &choice["message"];
-            // Prefer `content`; reasoning models may expose the answer in
-            // `reasoning_content` (DeepSeek/TokenRouter) or `reasoning`
-            // (OpenRouter Nemotron et al.) when they hit the token cap
-            // before answering.
-            let raw = message["content"]
-                .as_str()
-                .filter(|t| !t.trim().is_empty())
-                .or_else(|| message["reasoning_content"].as_str())
-                .or_else(|| message["reasoning"].as_str())
-                .unwrap_or_default();
-            return Ok(extract_final(&strip_thinking(raw)));
+            return completion_answer(choice);
         }
     }
+}
+
+#[cfg(feature = "llm")]
+fn completion_answer(choice: &serde_json::Value) -> std::result::Result<String, String> {
+    match choice["finish_reason"].as_str() {
+        Some("length") => return Err("completion exceeded its final token budget".into()),
+        Some("stop") | None => {}
+        Some(reason) => {
+            return Err(format!(
+                "completion did not finish with an answer ({reason})"
+            ))
+        }
+    }
+    let message = &choice["message"];
+    let raw = message["content"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            ["reasoning_content", "reasoning"]
+                .into_iter()
+                .find_map(|key| message[key].as_str().filter(|s| s.contains("Final:")))
+        })
+        .ok_or("completion has no answer")?;
+    let answer = extract_final(&strip_thinking(raw));
+    if answer.is_empty() {
+        return Err("completion has no answer".into());
+    }
+    Ok(answer)
 }
 
 #[cfg(feature = "llm")]
@@ -742,6 +765,7 @@ mod tests {
                 valid_from: None,
                 valid_until: None,
                 superseded_by: None,
+                superseded_at: None,
                 metadata: None,
             },
             score: 1.0,
