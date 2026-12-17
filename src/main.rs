@@ -329,13 +329,13 @@ fn build_reader(name: &str, mode: Option<&str>) -> Result<Box<dyn bench::reader:
 
 fn fmt_or_dash(value: Option<f64>) -> String {
     match value {
-        Some(v) => format!("{:.3}", v),
+        Some(v) => format!("{v:.3}"),
         None => "—".to_string(),
     }
 }
 
 fn fmt_fixed(value: f64) -> String {
-    format!("{:.3}", value)
+    format!("{value:.3}")
 }
 
 fn default_tenants_root(db: &std::path::Path) -> PathBuf {

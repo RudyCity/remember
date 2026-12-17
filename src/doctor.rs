@@ -708,7 +708,7 @@ fn check_sidecars(report: &mut DoctorReport, options: &DoctorOptions) {
         let mut missing = Vec::new();
         for (_token, grant) in file.tokens_view() {
             for tenant in &grant.tenants {
-                if !root.join(format!("{}.json", tenant)).exists() {
+                if !root.join(format!("{tenant}.json")).exists() {
                     missing.push(tenant.clone());
                 }
             }
@@ -1062,7 +1062,7 @@ mod tests {
         let good = serde_json::json!({"ts":1,"seq":1,"tool":"remember_add","tenant":"t9"});
         fs::write(
             audit_dir.join("t9.jsonl"),
-            format!("{}\n{{broken line\n", good),
+            format!("{good}\n{{broken line\n"),
         )
         .unwrap();
         let _env_guard = env_lock();

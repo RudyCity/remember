@@ -52,7 +52,7 @@ pub(crate) fn audit_dir(root: &Path) -> PathBuf {
 
 pub(crate) fn tenant_log_path(root: &Path, tenant: &str) -> Result<PathBuf> {
     crate::tenant::validate_tenant_id(tenant)?;
-    Ok(audit_dir(root).join(format!("{}.jsonl", tenant)))
+    Ok(audit_dir(root).join(format!("{tenant}.jsonl")))
 }
 
 /// Test-only lock so tests that toggle `REMEMBER_AUDIT` never run in
