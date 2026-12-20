@@ -1144,6 +1144,7 @@ mod tests {
     #[test]
     fn disk_space_reports_the_store_volume() {
         let root = temp_root("disk-space");
+        let _env_guard = env_lock();
         let report = run_doctor(&DoctorOptions {
             store_path: root.join("memory.json"),
             tenants_root: Some(root),
@@ -1182,6 +1183,8 @@ mod tests {
         value["entries"][0]["updated_at"] = serde_json::json!(now + 31_557_600);
         fs::write(&db, serde_json::to_string_pretty(&value).unwrap()).unwrap();
 
+        let _env_guard = env_lock();
+
         let report = run_doctor(&DoctorOptions {
             store_path: db,
             tenants_root: Some(root),
@@ -1205,6 +1208,8 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         value["entries"][0]["content"] = serde_json::json!("   ");
         fs::write(&db, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let _env_guard = env_lock();
 
         let report = run_doctor(&DoctorOptions {
             store_path: db,
