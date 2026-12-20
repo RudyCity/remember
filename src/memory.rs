@@ -603,8 +603,8 @@ pub enum Fusion {
     Rrf,
     /// Two-level session fusion: aggregate entry scores to sessions by max,
     /// fuse vector+BM25 session rankings with RRF, then fuse that hybrid
-    /// ranking with the vector ranking again (vector weight 1.7), mirroring
-    /// Uteke's vector+FTS5 session fusion instead of entry-level RRF.
+    /// ranking with the vector ranking again (vector weight 1.7), using
+    /// vector+FTS5 session fusion instead of entry-level RRF.
     SessionRrf,
     /// Like SessionRrf, but the session vector score is the cosine against
     /// the session's mean entry embedding (or its persisted session vector)
@@ -1022,7 +1022,7 @@ pub struct IngestConfig {
     /// as extractor). Falls back to the raw turn when extraction is empty.
     pub extract_facts: bool,
     /// Embed every newly ingested entry with the configured embedder and
-    /// store the vector on the entry (insert-time indexing, like Uteke),
+    /// store the vector on the entry (insert-time indexing),
     /// instead of lazy embedding at first recall.
     pub embed_at_ingest: bool,
     /// Session vectors at ingestion come from directly embedding the joined
@@ -1038,8 +1038,8 @@ impl IngestConfig {
     /// `embed_at_ingest` defaults to ON (set `REMEMBER_EMBED_AT_INGEST=0` to
     /// disable): with the local hashing embedder the cost is microseconds per
     /// entry, and insert-time indexing means a fresh process's first recall
-    /// is already fully indexed — the Uteke-style behaviour that made the
-    /// lazy path 25× slower in benchmarks.
+    /// is already fully indexed — avoiding the lazy path that was 25×
+    /// slower in benchmarks.
     pub fn from_env() -> Self {
         let window = std::env::var("REMEMBER_WINDOW")
             .ok()

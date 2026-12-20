@@ -1,208 +1,100 @@
 # AGENTS.md — remember
 
-Panduan kerja untuk agen yang mengerjakan repo ini. Aturan di sini adalah
-keputusan operator yang sudah ditetapkan — jangan dilanggar diam-diam.
+## Mandatory Language Policy (English for Repo)
 
-## Disiplin eksekusi — WAJIB (skill `instruction-fidelity`)
+- **All repository content MUST be written in English**: code, comments, documentation (`README.md`, `AGENTS.md`, guides), commit messages, pull requests, issues, release notes, and public messages.
+- Do not add new non-English text to this repository unless the operator explicitly requests it.
+- **Direct chat replies**: Match the user's language (Indonesian is fine when the user chats in Indonesian).
 
-Setiap turn, sebelum aksi apa pun: panggil tool `skill` dengan nama
-`instruction-fidelity` (terpasang global di
-`%USERPROFILE%\.agents\skills\instruction-fidelity`, SKILL.md v2.5.96)
-lalu jalankan kontraknya sampai selesai. Berlaku untuk SEMUA tugas —
-coding, debug, refactor, UI/UX, audit, review, delegasi subagent — bukan
-hanya saat skill disebut namanya. `SKILL.md` menang bila ada konflik
-dengan ringkasan ini.
+Working guide for agents working on this repository. The rules below are established operator decisions — do not violate them silently.
 
-1. **Deklarasi intent sekali per turn**: maksud, scope file, rencana,
-   batasan (`C⁻`). Aksi destruktif/eksternal/ireversibel/mahal/shared-
-   owner berhenti dan tunggu "Lanjut"; permintaan read-only atau
-   eksplisit berisiko rendah langsung jalan. Langkah berikutnya dibuka
-   dengan hasil tool sebelumnya (temuan/error/file:line), bukan
-   deklarasi ulang.
-2. **Preflight & read-before-write**: `git status` dulu — pekerjaan
-   paralel aktif (lihat aturan keras no. 5) — lalu baca file sebelum
-   mengedit.
-3. **Diff minimal**: tanpa reformat/refactor liar, tanpa dependency baru
-   yang tidak diminta.
-4. **Selesaikan 100%**: semua caller, test, dan edge case in-scope;
-   tidak ada `TODO`/stub, tidak memulangkan sisa pekerjaan ke operator.
-5. **Bukti terminal**: build/test/CLI dengan exit code 0 sebelum klaim
-   selesai; kutip output nyata, bukan penjelasan teori. `Bukti SC` 1–3
-   screenshot hanya bila tugas menyentuh UI/visual/artefak render.
-6. **Circuit breaker**: 2× gagal dengan akar masalah sama → stop variasi
-   serupa, ganti hipotesis, atau laporkan `BLOCKED` dengan bukti terminal.
-7. **Laporan ringkas**: status `DONE`/`PARTIAL`/`BLOCKED`, link file yang
-   berubah, lalu Opsi C (tabel keputusan untuk tugas multi-file, 1–2
-   baris untuk tugas kecil) tanpa filler.
+## Execution Discipline — MANDATORY (`instruction-fidelity` skill)
 
-Jangan menyalin isi skill ke repo ini — rujuk nama skill-nya saja. Update
-skill: `git -C "$env:USERPROFILE\.agents\skills\instruction-fidelity" pull`.
+On every turn, before any action: load the `instruction-fidelity` skill (installed globally at `%USERPROFILE%\.agents\skills\instruction-fidelity`, `SKILL.md` v2.5.96) and execute its contract through completion. This applies to ALL tasks — coding, debugging, refactoring, UI/UX, audits, reviews, and subagent delegation — not only when the skill is named explicitly. `SKILL.md` wins if there is any conflict with this summary.
 
-## Identitas proyek
+1. **Declare intent once per turn**: intent, target file scope, plan, and constraints (`C⁻`). Stop and wait for `"Lanjut"` / explicit approval only for destructive, external, irreversible, costly, or shared-owner actions; read-only or explicit low-risk requests proceed directly. Begin subsequent steps with the previous tool result (finding/error/`file:line`), not a repeated declaration.
+2. **Preflight & read-before-write**: run `git status` first — parallel work is active (see hard rule no. 5) — then read files before editing.
+3. **Minimal diff**: no unrelated reformatting/refactoring and no unrequested new dependencies.
+4. **Finish 100%**: cover every in-scope caller, test, and edge case; no `TODO`/stubs, and do not push remaining work back to the operator.
+5. **Terminal proof**: confirm build/test/CLI with exit code `0` before claiming done; quote actual output instead of theoretical explanations. Include 1–3 screenshots only when the task touches UI/visual/rendered artifacts.
+6. **Circuit breaker**: 2× consecutive failures with the same root cause → stop repeating similar variations, switch hypothesis, or report `BLOCKED` with terminal evidence.
+7. **Concise report**: status (`DONE`/`PARTIAL`/`BLOCKED`), links to changed files, and Option C next steps (compact decision table for multi-file tasks, 1–2 lines for small tasks) with no filler.
 
-- Nama/brand: **`remember`** (binary dan crate, bukan `agent-memory`).
-- Stack: host **Rust** + integrasi scripting **Rune**
-  (https://rune-rs.github.io/). **Jangan pakai RudyLang** — operator
-  secara eksplisit menolaknya.
-- CLI: `add` (alias lama `remember` tetap diterima), `recall`, `list`,
-  `forget`, `stats`, `run`, `bench`, `judge`, `embed-sessions`,
-  `consolidate`, `serve`.
-- Env DB kanonis: `REMEMBER_DB` (`AGENT_MEMORY_DB` fallback lama).
-- Store default JSON; SQLite opsional via feature `sqlite` untuk path
-  `*.db|*.sqlite|*.sqlite3` (entries + FTS5 porter + vektor per-entry
-  dan per-sesi di `session_vectors`).
-- Embedding default: hashing lokal deterministik. Neural bersifat opt-in.
+Do not copy the skill contents into this repository — reference the skill name only. Update the skill with: `git -C "$env:USERPROFILE\.agents\skills\instruction-fidelity" pull`.
 
-## Aturan keras operator
+## Project Identity
 
-1. **Selalu pakai model GRATIS.** Hanya model `*-free` di TokenRouter:
-   - Reader utama: `z-ai/glm-5.3-flash-free`
-   - Judge/alternatif: `deepseek/deepseek-v4.1-flash-1017-free`
-   - `deepseek/deepseek-v4.1-flash-1214-free` juga ada di katalog free
-     (2026-12-16).
-   - `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` ada di katalog
-     tapi kena 429 beruntun di free-tier — hindari.
-   - Model berbayar selalu 403 `insufficient_user_quota` pada key ini
-     (saldo $0.00). **Jangan** menghabiskan waktu mencobanya lagi.
-   - **Status 2026-12-16: operator memberikan key TokenRouter baru yang
-     valid** (lewat env var proses `REMEMBER_LLM_API_KEY`; jangan pernah
-     menulis nilainya ke file/commit). Key lama sudah 401 dan dibuang.
-     `/v1/models` OK (174 model), GLM free dan DeepSeek free merespons.
-     Kuota berbayar/embedding API tetap $0.00.
-2. **Tanpa server lokal.** Jangan menjalankan `llama-server`/Ollama untuk
-   reader maupun embedding. Semua LLM/embedding eksternal lewat
-   TokenRouter API (`https://api.tokenrouter.com/v1`). Jalur embedding
-   API (`openai/text-embedding-3-small`) juga sedang kehabisan kuota —
-   anggap terblokir sampai operator mengisi ulang.
-3. **Jangan pernah menulis API key sungguhan** ke file, README, commit,
-   log, atau ringkasan. Key hanya di env var proses
-   (`REMEMBER_LLM_API_KEY` / `REMEMBER_EMBED_API_KEY`).
-4. **Jangan klaim kemenangan keseluruhan** atas sistem besar sebelum
-   bukti equal-k, full-dataset, dan protokol judge yang eksplisit.
-   Laporkan kemenangan parsial apa adanya, termasuk yang kalah.
-5. **Pekerjaan paralel sedang aktif di workspace yang sama**
-   (terutama `src/mcp.rs`, `src/tenant.rs`, sebagian `src/audit.rs`,
-   `src/auth.rs`, `src/reflect.rs`, dan perubahan di `src/main.rs` /
-   `src/lib.rs` / `src/memory.rs`). Perlakukan sebagai pekerjaan
-   pengguna: periksa isi/diff terkini sebelum mengedit file-file itu,
-   jangan menimpa tanpa membaca.
-6. **OpenRouter key (2026-12-16)**: operator memberi key OpenRouter
-   (`sk-or-v1-...`, jangan pernah ditulis ke file/commit). **Hanya model
-   `:free` yang boleh dipakai — model berbayar (termasuk
-   `openrouter/auto`, route ke gpt-6.2-sol ± $0,005/soal bench) JANGAN
-   dipakai walau kredit tersisa; perintah operator 2026-12-16.** Model
-   `:free` punya **kuota harian 1000 request per key**
-   (`GET /api/v1/auth/key` → `free_model_daily_requests`), reset harian
-   (X-RateLimit-Reset header; terukur: tengah malam UTC berikutnya).
-   GLM-5.3:free dan model free lain sering 429 upstream beruntun (shared
-   pool overload). Model reasoning free butuh parameter
-   `reasoning: {enabled:false, exclude:true}` agar cepat — reader
-   mengirimnya saat `REMEMBER_LLM_REASONING=off`; tanpa itu ±20 s/soal
-   dan jawaban bisa mendarat di field `reasoning` (reader kini
-   fallback ke situ). Beberapa provider free MENOLAK field `reasoning`
-   (400, mis. meta/muse-ember) — reader otomatis mengulang tanpa field itu.
-   Reader kini punya fallback chain: `REMEMBER_LLM_MODEL_FALLBACK="m1,m2"`
-   (rotasi saat 429/5xx, sticky ke model terakhir yang sukses).
-   Receipt `locomo-conv4-nemotron35-{short,timeline}` + 
-   `locomo-conv4-muse-ember-temporal` (model beda, tak sebanding) sudah
-   ada; ulangi temporal/multi dengan nemotron setelah reset harian, dan
-   hitung dulu budget request sebelum sweep (260 soal × retry bisa jauh
-   melebihi 1000 — kejadian nyata: used=2026 dalam satu hari karena
-   retry 429 dihitung penuh). **Circuit breaker kini aktif di reader**:
-   3× 429 beruntun → cooldown 5 menit, request berikutnya langsung
-   error tanpa menyentuh provider sampai cooldown habis (live smoke:
-   11 s vs 30 s backoff penuh). Untuk sweep besar: jalankan probe
-   tunggal dulu; kalau 429, tunggu reset — jangan paksa bench.
-7. **TokenRouter key kedua (2026-12-16)**: operator memberi key
-   TokenRouter valid (`REMEMBER_LLM_API_KEY`, jangan pernah ditulis ke
-   file/commit). `z-ai/glm-5.3-flash-free` merespons (perlu
-   `REMEMBER_LLM_MAX_TOKENS` ≥ 256 karena reasoning head memakan budget
-   sebelum content). **Inilah reader utama untuk receipt perbandingan
-   reader-mode** — GLM conv-4 short/timeline/multi receipts sudah
-   memakainya, sehingga run `temporal` GLM membandingkan mode prompt
-   pada reader yang SAMA. Latensi GLM ±16 s/soal (reasoning panjang) →
-   260 soal parallel 4 ≈ 18 menit per mode.
+- Name/brand: **`remember`** (binary and crate, not `agent-memory`).
+- Stack: **Rust** host + **Rune** scripting integration (https://rune-rs.github.io/). **Do not use RudyLang** — the operator explicitly rejected it.
+- CLI: `add` (legacy alias `remember` is still accepted), `recall`, `list`, `forget`, `stats`, `run`, `bench`, `judge`, `embed-sessions`, `consolidate`, `serve`.
+- Canonical DB env var: `REMEMBER_DB` (`AGENT_MEMORY_DB` legacy fallback).
+- Default store: JSON; optional SQLite via feature `sqlite` for `*.db|*.sqlite|*.sqlite3` paths (entries + FTS5 porter + per-entry and per-session vectors in `session_vectors`).
+- Default embedding: deterministic local hashing. Neural embeddings are opt-in.
 
-## Build & bench yang aman
+## Operator Hard Rules
 
-- Binary di `target/release/remember.exe` bisa tertimpa build paralel
-  tanpa feature `llm`/`embeddings` (gejala: `llm reader needs a rebuild
-  with --features llm`). Untuk bench panjang/lama selalu:
+1. **Always use FREE models.** Only `*-free` models on TokenRouter:
+   - Primary reader: `z-ai/glm-5.3-flash-free`
+   - Judge/alternative: `deepseek/deepseek-v4.1-flash-1017-free`
+   - `deepseek/deepseek-v4.1-flash-1214-free` is also in the free catalog (2026-12-16).
+   - `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` is in the catalog but hits consecutive 429s on the free tier — avoid it.
+   - Paid models always return 403 `insufficient_user_quota` on this key ($0.00 balance). **Do not** waste time retrying them.
+   - **Status 2026-12-16: the operator provided a valid new TokenRouter key** (via process env var `REMEMBER_LLM_API_KEY`; never write its value to files or commits). The old key returned 401 and was discarded. `/v1/models` OK (174 models); GLM free and DeepSeek free respond. Paid/embedding API quota remains $0.00.
+2. **No local servers.** Do not run `llama-server`/Ollama for either reader or embeddings. All external LLM/embedding traffic goes through the TokenRouter API (`https://api.tokenrouter.com/v1`). The API embedding route (`openai/text-embedding-3-small`) is also out of quota — treat it as blocked until the operator tops up.
+3. **Never write real API keys** into files, README, commits, logs, or summaries. Keys live only in process env vars (`REMEMBER_LLM_API_KEY` / `REMEMBER_EMBED_API_KEY`).
+4. **Do not claim overall superiority** over large systems before equal-k, full-dataset evidence with an explicit judge protocol. Report partial wins honestly, including losses.
+5. **Parallel work is active in the same workspace** (especially `src/mcp.rs`, `src/tenant.rs`, parts of `src/audit.rs`, `src/auth.rs`, `src/reflect.rs`, and changes in `src/main.rs` / `src/lib.rs` / `src/memory.rs`). Treat them as user work: inspect current contents/diffs before editing those files, and never overwrite without reading.
+6. **OpenRouter key (2026-12-16)**: the operator provided an OpenRouter key (`sk-or-v1-...`, never write it to files or commits). **Only `:free` models may be used — do NOT use paid models (including `openrouter/auto`, which routes to `gpt-6.2-sol` at ~$0.005/bench question) even if credit remains; operator directive 2026-12-16.** `:free` models have a **daily quota of 1,000 requests per key** (`GET /api/v1/auth/key` → `free_model_daily_requests`), resetting daily (`X-RateLimit-Reset` header; observed: next UTC midnight). GLM-5.3:free and other free models frequently hit consecutive upstream 429s (shared pool overload). Free reasoning models require `reasoning: {enabled:false, exclude:true}` to be fast — the reader sends this when `REMEMBER_LLM_REASONING=off`; without it, latency is ~20 s/question and answers can land in the `reasoning` field (the reader now falls back to it). Some free providers reject the `reasoning` field (400, e.g., `meta/muse-ember`) — the reader automatically retries without it. The reader now supports a fallback chain: `REMEMBER_LLM_MODEL_FALLBACK="m1,m2"` (rotates on 429/5xx, sticky to the last successful model). Receipts `locomo-conv4-nemotron35-{short,timeline}` and `locomo-conv4-muse-ember-temporal` (different model, not comparable) already exist; rerun temporal/multi with nemotron after the daily reset, and calculate the request budget before sweeping (260 questions × retries can far exceed 1,000 — real incident: `used=2026` in one day because 429 retries count in full). **Circuit breaker is active in the reader**: 3× consecutive 429s → 5-minute cooldown; subsequent requests fail immediately without touching the provider until cooldown expires (live smoke: 11 s vs 30 s full backoff). For large sweeps: run a single probe first; if it returns 429, wait for the reset — do not force the benchmark.
+7. **Second TokenRouter key (2026-12-16)**: the operator provided a valid TokenRouter key (`REMEMBER_LLM_API_KEY`, never write it to files or commits). `z-ai/glm-5.3-flash-free` responds (requires `REMEMBER_LLM_MAX_TOKENS` ≥ 256 because the reasoning head consumes budget before content). **This is the primary reader for reader-mode comparison receipts** — GLM conv-4 short/timeline/multi receipts already use it, so the GLM `temporal` run compares prompt modes on the SAME reader. GLM latency is ~16 s/question (long reasoning) → 260 questions at parallel 4 ≈ 18 minutes per mode.
+
+## Safe Build & Benchmark Workflow
+
+- The binary at `target/release/remember.exe` can be overwritten by parallel builds without `llm`/`embeddings` features (symptom: `llm reader needs a rebuild with --features llm`). For long benchmarks, always:
   1. `CARGO_TARGET_DIR=data/target-mine cargo build --release --features sqlite,embeddings,llm`
-  2. Salin binary ke `data/bench-remember<N>.exe` (nomor menaik).
-  3. Jalankan bench segera.
-- Test suite: `cargo test --lib --features sqlite,embeddings,llm`
-  (81 test lolos per 2026-12-16; jumlah bertambah dari pekerjaan paralel).
-- Binary bench terbaru: `data/bench-remember8.exe` (retry multi-hop +
-  auto-eskalasi token saat `finish_reason == "length"`). `max_tokens`
-  awal tetap dari `REMEMBER_LLM_MAX_TOKENS`; bila jawaban terpotong,
-  reader mengulang prompt yang sama dengan budget 2x hingga 4x budget
-  awal. Ini menutup temuan 19/98 prediksi multi-hop held-out yang berupa
-  dump penalaran terpotong (~900–1.100 karakter) pada cap 256 token.
-- Disk D: pernah penuh total (0 GB) dan membunuh proses secara senyap —
-  cek `Get-PSDrive D` sebelum run panjang; jangan menumpuk wheel/tool
-  download di `data/tools/`.
-- Checkpoint bench hanya muncul di Phase 3 (setelah semua jawaban satu
-  item selesai di Phase 2). Absennya checkpoint ≠ macet. Progress
-  mingguan tercetak tiap 50 soal ke stderr yang diredirect.
+  2. Copy the binary to `data/bench-remember<N>.exe` (incrementing number).
+  3. Run the benchmark immediately.
+- Test suite: `cargo test --lib --features sqlite,embeddings,llm` (81 tests passing as of 2026-12-16; count grows with parallel work).
+- Latest benchmark binary: `data/bench-remember8.exe` (multi-hop retry + automatic token escalation on `finish_reason == "length"`). Initial `max_tokens` still comes from `REMEMBER_LLM_MAX_TOKENS`; if the answer is truncated, the reader retries the same prompt with 2× up to 4× the initial budget. This closes the finding where 19/98 held-out multi-hop predictions were truncated reasoning dumps (~900–1,100 chars) at the 256-token cap.
+- Drive `D:` previously hit 100% full (0 GB) and silently killed processes — check `Get-PSDrive D` before long runs; do not accumulate wheel/tool downloads under `data/tools/`.
+- Benchmark checkpoints appear only in Phase 3 (after all answers for an item complete in Phase 2). Missing checkpoints ≠ hung. Progress prints every 50 questions to redirected stderr.
 
-## Konfigurasi terbaik terukur (dengan receipts di bench-results/)
+## Best Measured Configurations (with receipts in `bench-results/`)
 
-| Benchmark | Konfigurasi | Hasil |
+| Benchmark | Configuration | Result |
 |---|---|---|
-| LongMemEval-S (500 q) | SessionRrf + meanlist (bobot 0,5), BGE, window=2 | strict@5 **0,906** (Uteke 0,876), strict@10 0,946 (Uteke 0,952) |
-| LongMemEval-S hash | SessionRrf + meanlist, hash | strict@5 0,726, strict@10 0,792 |
-| LoCoMo QA held-out conv4–6 (660 q) | additive, window=2, dates, top-20, reader GLM-free | judge GLM 0,676 overall / 0,640 answerable-only; multi-hop 25/98 |
-| LoCoMo QA conv-4 (260 q) | sama, dinilai DeepSeek (cross-family) | 0,669 overall / 0,603 answerable-only |
-| LoCoMo QA conv-4, dua-pass multi v2 (260 q) | additive, `--reader-mode multi --multi-hop`, max_tokens 512 + eskalasi, guard premis palsu | judge GLM **0,804** overall / 0,759 answerable-only; judge DeepSeek 0,773 / 0,719; multi-hop 17/37 |
-| LoCoMo QA gabungan 660 q, dua-pass multi v2 | conv-4 pengembangan (260) + conv-5–6 evaluasi (400); bukan equal-context dengan short | judge GLM **0,792** overall / **0,742** non-adversarial; judge DeepSeek lintas-keluarga 0,764 / 0,704; multi-hop 47/98 (GLM) / 37/98 (DeepSeek) |
-| LoCoMo QA conv-4, prompt-mode sweep (short/timeline/temporal) | reader GLM-free sama, judge GLM | short **0,685** > temporal 0,627 > timeline 0,623 — semua variasi prompt DITOLAK; temporal kategori sendiri 13/40 vs short 21/40 |
+| LongMemEval-S (500 q) | SessionRrf + meanlist (weight 0.5), BGE, window=2 | strict@5 **0.906**, strict@10 0.946 (published session-fusion baseline: 0.876 / 0.952 on 470 q) |
+| LongMemEval-S hash | SessionRrf + meanlist, hash | strict@5 0.726, strict@10 0.792 |
+| LoCoMo QA held-out conv4–6 (660 q) | additive, window=2, dates, top-20, reader GLM-free | judge GLM 0.676 overall / 0.640 answerable-only; multi-hop 25/98 |
+| LoCoMo QA conv-4 (260 q) | same, judged by DeepSeek (cross-family) | 0.669 overall / 0.603 answerable-only |
+| LoCoMo QA conv-4, two-pass multi v2 (260 q) | additive, `--reader-mode multi --multi-hop`, max_tokens 512 + escalation, false-premise guard | judge GLM **0.804** overall / 0.759 answerable-only; judge DeepSeek 0.773 / 0.719; multi-hop 17/37 |
+| LoCoMo QA combined 660 q, two-pass multi v2 | conv-4 dev (260) + conv-5–6 eval (400); not equal-context with short | judge GLM **0.792** overall / **0.742** non-adversarial; cross-family judge DeepSeek 0.764 / 0.704; multi-hop 47/98 (GLM) / 37/98 (DeepSeek) |
+| LoCoMo QA conv-4, prompt-mode sweep (short/timeline/temporal) | same GLM-free reader, GLM judge | short **0.685** > temporal 0.627 > timeline 0.623 — all prompt variations REJECTED; temporal own category 13/40 vs short 21/40 |
 
-Perbandingan LME-S belum setara: `remember` mencakup 500 soal, Uteke
-470. Bandingkan kembali pada subset yang sama. Skor LoCoMo historis
-menggunakan anggaran bukti dan protokol judge yang berbeda dari sistem
-terbitan. **Superioritas keseluruhan belum terbukti.**
+The LME-S comparison is not yet equal-set: `remember` covers 500 questions, while the published baseline covers 470. Re-compare on the same subset. Historical LoCoMo scores use different evidence budgets and judge protocols than published systems. **Overall superiority is not yet proven.**
 
-## Hal yang sudah diukur dan DITOLAK — jangan diulang tanpa alasan baru
+## Measured and REJECTED Approaches — Do Not Retry Without New Evidence
 
-- RRF entry-level & RRF ter-truncasi; session-mean sebagai sinyal utama;
-  `--sess-topk 2`; `--sess-bm25-text`; session diversity/boost;
-  rerank; qstop; sentence-split; ekstraksi fakta sebagai pengganti turn
-  (retrieval item-1 jatuh 0,909→0,741).
-- Direct session embedding: terburuk di held-out LoCoMo (0,833);
-  di LME-S tiga kali gagal (crash llama-server batch panjang, CPU ORT
-  180 dtk/item, HTTP direct-dedup berhenti di 150/500 dengan ceiling
-  strict@10 0,948).
-- Prompt steps / evidence-first / **timeline** (timeline GLM conv-4:
-  162/260 vs short 178/260, multi-hop 4/37 vs 7/37 — ditolak).
-- Tukar reader antar-flash (DeepSeek↔GLM): dalam noise (±2 poin).
-- ORT CUDA EP: tidak engage di mesin ini (GPU idle terukur, 3 jalur uji).
-- Reader lokal Qwen2.5-7B: dihentikan atas arahan operator (tanpa
-  server lokal), bukan vonis kualitas.
+- Entry-level RRF & truncated RRF; session-mean as primary signal; `--sess-topk 2`; `--sess-bm25-text`; session diversity/boost; rerank; qstop; sentence-split; fact extraction replacing turns (item-1 retrieval dropped 0.909→0.741).
+- Direct session embedding: worst on held-out LoCoMo (0.833); failed three times on LME-S (`llama-server` crash on long batch, CPU ORT 180 s/item, HTTP direct-dedup stopped at 150/500 with strict@10 ceiling 0.948).
+- Steps / evidence-first / **timeline** prompts (GLM timeline conv-4: 162/260 vs short 178/260, multi-hop 4/37 vs 7/37 — rejected).
+- Swapping flash readers (DeepSeek↔GLM): within noise (±2 points).
+- ORT CUDA EP: does not engage on this machine (GPU measured idle across 3 test paths).
+- Local Qwen2.5-7B reader: stopped per operator directive (no local servers), not a quality verdict.
 
-## Protokol benchmark
+## Benchmark Protocol
 
-- Dataset: `data/locomo10.json`, `data/longmemeval_s_cleaned.json`.
-- Mapping kategori LoCoMo terverifikasi: 1=multi-hop, 2=temporal,
-  3=open-domain, 4=single-hop, 5=adversarial. Gold kosong diuji dengan
-  **abstention**. Kategori 5 juga punya beberapa gold non-kosong; metrik
-  yang mengecualikan seluruh kategori 5 harus diberi label non-adversarial.
-- Jangan melaporkan percakapan yang dipakai tuning sebagai holdout.
-  Untuk pembacaan v2, pisahkan conv-4 (pengembangan) dari conv-5–6 (evaluasi).
-- Judge idealnya keluarga berbeda dari reader. Efek ganti-judge terukur
-  ±2 poin; bias self-family GLM terukur +1,6 poin — selalu nyatakan.
-- Setiap angka yang diklaim harus punya receipt JSON di `bench-results/`
-  (config melekat di JSON). Perbarui `bench-results/README.md` untuk
-  receipt parsial/nonstandar beserta alasannya.
-- Run yang divonis mustahil-lanjut secara matematis dari checkpoint
-  (mis. ceiling strict@10 < target) boleh dihentikan lebih awal —
-  simpan snapshot parsialnya sebagai receipt dan catat hitungannya.
+- Datasets: `data/locomo10.json`, `data/longmemeval_s_cleaned.json`.
+- Verified LoCoMo category mapping: 1=multi-hop, 2=temporal, 3=open-domain, 4=single-hop, 5=adversarial. Empty gold answers are evaluated via **abstention**. Category 5 also contains a few non-empty gold answers; metrics excluding all of category 5 must be labeled non-adversarial.
+- Never report tuning conversations as holdout. For v2 reading, keep conv-4 (dev) separate from conv-5–6 (eval).
+- The judge should ideally be from a different model family than the reader. Judge-swap effect is measured at ±2 points; GLM self-family bias is measured at +1.6 points — always disclose it.
+- Every claimed number must have a JSON receipt in `bench-results/` (config embedded in the JSON). Update `bench-results/README.md` for partial/non-standard receipts with reasons.
+- A run mathematically guaranteed not to reach its target from a checkpoint (e.g., strict@10 ceiling < target) may be stopped early — keep its partial snapshot as a receipt and record the math.
 
-## Contoh perintah (tanpa nilai key — isi dari env operator)
+## Example Commands (no key values — populate from operator env)
 
 ```powershell
 $env:REMEMBER_LLM_BASE_URL="https://api.tokenrouter.com/v1"
-# $env:REMEMBER_LLM_API_KEY sudah diset operator di proses ini
+# $env:REMEMBER_LLM_API_KEY is already set by the operator in this process
 $env:REMEMBER_LLM_MODEL="z-ai/glm-5.3-flash-free"
 $env:REMEMBER_LLM_MAX_TOKENS="256"
 ./data/bench-remember<N>.exe bench --dataset data/locomo10.json --format locomo `
@@ -210,12 +102,6 @@ $env:REMEMBER_LLM_MAX_TOKENS="256"
   --parallel 4 --predictions-out data/pred.jsonl --out data/report.json
 ```
 
-Embedding HTTP (bila kuota tersedia): `REMEMBER_EMBED_BASE_URL`,
-`REMEMBER_EMBED_MODEL`, `REMEMBER_EMBED_API_KEY`,
-`REMEMBER_EMBED_CHUNK` (default 4; naikkan untuk API hosted),
-`REMEMBER_EMBED_PARALLEL` (default 4).
+HTTP embedding (when quota is available): `REMEMBER_EMBED_BASE_URL`, `REMEMBER_EMBED_MODEL`, `REMEMBER_EMBED_API_KEY`, `REMEMBER_EMBED_CHUNK` (default 4; increase for hosted APIs), `REMEMBER_EMBED_PARALLEL` (default 4).
 
-Flag retrieval yang bisa disapu: `--cos-weight`, `--tag-weight`,
-`--sess-mean-list`, `--sess-mean-weight` (default 0,5), `--sess-topk`,
-`--sess-boost`, `--temporal-bias`, `--reader-mode short|timeline|multi`
-(+`--multi-hop` untuk hop groups).
+Sweepable retrieval flags: `--cos-weight`, `--tag-weight`, `--sess-mean-list`, `--sess-mean-weight` (default 0.5), `--sess-topk`, `--sess-boost`, `--temporal-bias`, `--reader-mode short|timeline|multi` (+`--multi-hop` for hop groups).

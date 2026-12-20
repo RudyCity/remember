@@ -1,15 +1,15 @@
 //! MCP (Model Context Protocol) server over stdio, JSON-RPC 2.0.
 //!
-//! Spek yang diimplementasikan: lifecycle `initialize` → `initialized` →
-//! `tools/list` / `tools/call`, plus `resources/list` dan `resources/read`
-//! (satu resource `stats://<tenant>` per tenant yang ada). `ping` dijawab.
-//! Notifications (`initialized`, `cancelled`) diterima tanpa balasan.
-//! Transport: satu request JSON per baris di stdin (line-delimited, juga
-//! menerima batch JSON-RPC), balasan satu baris JSON di stdout; log ke
-//! stderr. Mode `--http` (streamable HTTP) menyusul bila dibutuhkan.
+//! Implemented spec: lifecycle `initialize` -> `initialized` ->
+//! `tools/list` / `tools/call`, plus `resources/list` and `resources/read`
+//! (one `stats://<tenant>` resource per existing tenant). `ping` is answered.
+//! Notifications (`initialized`, `cancelled`) are accepted without a reply.
+//! Transport: one JSON request per line on stdin (line-delimited, also
+//! accepts JSON-RPC batches), one JSON reply line on stdout; logs to stderr.
+//! `--http` mode (streamable HTTP) is supported behind the `mcp-http` feature.
 //!
-//! Semua tools scoping-nya per tenant: `tenant` diambil dari argumen tool,
-//! fallback ke env `REMEMBER_TENANT`, default `default`.
+//! All tools are tenant-scoped: `tenant` is taken from the tool arguments,
+//! falling back to env `REMEMBER_TENANT`, defaulting to `default`.
 
 use crate::memory::{MemoryKind, MemoryStore};
 use crate::tenant::TenantRegistry;
